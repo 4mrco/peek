@@ -15,6 +15,9 @@ venv/
 # SWP do Vim / arquivos temporários
 *.swp
 *~
-# AI Agents
+# AI Agents & Private Docs
+docs/
+.agents
 .agents/
+PROJECT_STATE.md
 skills-lock.json
