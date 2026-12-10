@@ -1,9 +1,9 @@
-# PEEK (KSlide)
+# PEEK
 
 > [!WARNING]
 > **Disclaimer:** Este é um projeto experimental projetado especificamente para o ecossistema Wayland e KDE Plasma. Ele faz uso ostensivo de chamadas nativas de D-Bus e integração direta com o PulseAudio. Compatibilidade com X11 ou outros compositores/ambientes não é garantida e pode apresentar comportamentos inesperados.
 
-PEEK (anteriormente KSlide) é um painel lateral dinâmico de controle de mídia e volume, focado em minimalismo e eficiência máxima. 
+PEEK é um painel lateral dinâmico de controle de mídia e volume, focado em minimalismo e eficiência máxima. 
 
 ## Filosofia do Projeto
 
@@ -53,3 +53,6 @@ python3 main.py
 ```
 
 O aplicativo será registrado no D-Bus como `org.peek.App` operando na interface `/App`. Ele pode ser convocado na tela por chamadas D-Bus associadas aos *Edge Triggers* ou *Shortcuts* do KDE Plasma.
+
+> [!TIP]
+> Para que o gatilho de canto (`kslide-edge-trigger`) funcione também sobre jogos e vídeos em tela cheia no KDE Plasma, ative **"Remain active when windows are fullscreen"** em `kcmshell6 kcm_kwinscreenedges` (ou defina `[ScreenEdges] RemainActiveOnFullscreen=true` no `kwinrc`).

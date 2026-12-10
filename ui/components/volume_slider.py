@@ -204,6 +204,7 @@ class VolumeSlider(QWidget):
         super().__init__(parent)
         
         self._stream_index: int = -1  # -1 = master, outro = sink input index
+        self._icon_cache_key: Any = None
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -243,6 +244,16 @@ class VolumeSlider(QWidget):
             icon = QIcon.fromTheme("audio-volume-high")
         pixmap = icon.pixmap(16, 16)
         self._icon_label.setPixmap(pixmap)
+
+    def set_resolved_icon(self, cache_key: Any, icon: QIcon, app_name: str = "") -> None:
+        """Aplica ícone já resolvido evitando recriação redundante do pixmap no polling."""
+        if cache_key == self._icon_cache_key:
+            return
+        self._icon_cache_key = cache_key
+        if app_name:
+            self._app_name = app_name
+        effective = icon if not icon.isNull() else QIcon.fromTheme("audio-volume-high")
+        self._icon_label.setPixmap(effective.pixmap(16, 16))
 
     def set_stream_index(self, index: int) -> None:
         """Registra o index do sink input PulseAudio para mute toggle."""

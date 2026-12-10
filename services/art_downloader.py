@@ -18,9 +18,77 @@ Cache simples: se a URL não mudou, não re-baixa.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QObject, QUrl, Signal, Slot
+from pathlib import Path
+
+from PySide6.QtCore import QByteArray, QObject, QUrl, Signal, Slot
 from PySide6.QtGui import QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+
+_LOCAL_READ_LIMIT_BYTES: int = 20 * 1024 * 1024
+_PNG_SIG: bytes = b"\x89PNG\r\n\x1a\n"
+_JPEG_SIG: bytes = b"\xff\xd8\xff"
+
+
+def detect_image_format(data: bytes | bytearray | memoryview | QByteArray) -> str | None:
+    """Detecta formato de imagem comum pelos bytes mágicos (sem confiar em extensão)."""
+    if isinstance(data, QByteArray):
+        hdr = bytes(data.left(16))
+    else:
+        hdr = bytes(data[:16])
+
+    if len(hdr) >= 8 and hdr[:8] == _PNG_SIG:
+        return "PNG"
+    if len(hdr) >= 3 and hdr[:3] == _JPEG_SIG:
+        return "JPEG"
+    if len(hdr) >= 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WEBP":
+        return "WEBP"
+    if len(hdr) >= 6 and hdr[:6] in (b"GIF87a", b"GIF89a"):
+        return "GIF"
+    return None
+
+
+def decode_pixmap_from_bytes(data: bytes | bytearray | QByteArray) -> QPixmap:
+    """Decodifica bytes em QPixmap passando o formato explícito quando reconhecido."""
+    if isinstance(data, QByteArray):
+        if data.isEmpty():
+            return QPixmap()
+    elif not data:
+        return QPixmap()
+
+    pixmap = QPixmap()
+    fmt = detect_image_format(data)
+    if fmt is not None:
+        if pixmap.loadFromData(data, fmt) and not pixmap.isNull():
+            return pixmap
+        pixmap = QPixmap()
+
+    pixmap.loadFromData(data)
+    return pixmap
+
+
+def load_local_pixmap(file_path: str | Path) -> QPixmap:
+    """Carrega QPixmap de arquivo local usando magic bytes (suporta arquivos sem extensão)."""
+    path = Path(file_path)
+    try:
+        if not path.is_file():
+            return QPixmap()
+        size = path.stat().st_size
+        if size <= 0:
+            return QPixmap()
+        if size <= _LOCAL_READ_LIMIT_BYTES:
+            return decode_pixmap_from_bytes(path.read_bytes())
+
+        with path.open("rb") as f:
+            hdr = f.read(16)
+        fmt = detect_image_format(hdr)
+        pixmap = QPixmap()
+        if fmt is not None and pixmap.load(str(path), fmt) and not pixmap.isNull():
+            return pixmap
+        pixmap = QPixmap()
+        pixmap.load(str(path))
+        return pixmap
+    except OSError:
+        return QPixmap()
 
 
 class ArtDownloader(QObject):
@@ -71,11 +139,12 @@ class ArtDownloader(QObject):
 
         qurl = QUrl(url)
 
-        # file:// → carrega direto do disco (sem rede)
+        # file:// → carrega direto do disco (sem rede, com detecção por magic bytes)
         if qurl.isLocalFile():
-            pixmap = QPixmap(qurl.toLocalFile())
+            local_path = qurl.toLocalFile()
+            pixmap = load_local_pixmap(local_path)
             if pixmap.isNull():
-                print(f"[PEEK:Art] Falha ao carregar arquivo local: {qurl.toLocalFile()}")
+                print(f"[PEEK:Art] Falha ao carregar arquivo local: {local_path}")
                 self.art_cleared.emit()
             else:
                 self.art_ready.emit(pixmap)
@@ -112,8 +181,8 @@ class ArtDownloader(QObject):
         data = reply.readAll()
         reply.deleteLater()
 
-        pixmap = QPixmap()
-        if not pixmap.loadFromData(data):
+        pixmap = decode_pixmap_from_bytes(data)
+        if pixmap.isNull():
             print("[PEEK:Art] Falha ao decodificar imagem da rede.")
             self.art_cleared.emit()
             return

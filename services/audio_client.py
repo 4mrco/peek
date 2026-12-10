@@ -23,13 +23,14 @@ Slots para a UI:
 from __future__ import annotations
 
 import subprocess
+import threading
 import time
 import traceback
 from typing import Any
 
 import pulsectl
 
-from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 
 
 # Intervalo de polling (ms) — pulsectl event_callback é bloqueante,
@@ -82,11 +83,15 @@ class _AudioWorker(QObject):
     master_mute_changed   = Signal(bool)
     app_volumes_changed   = Signal(list)
     mic_mute_changed      = Signal(bool)  # estado de mute do microfone padrão
+    sync_completed        = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self._pulse: pulsectl.Pulse | None = None
         self._timer: QTimer | None = None
+        self._polling_active: bool = True
+        self._write_seq: int = 0
+        self._write_lock = threading.Lock()
 
         # Cache para só emitir quando mudar
         self._last_master_vol:  int            = -1
@@ -99,51 +104,92 @@ class _AudioWorker(QObject):
         self._is_mono:          bool                 = False
         self._mono_base_sink:   str                  = ""
 
+    def mark_user_write(self) -> None:
+        """Registra escrita do usuário para impedir que um poll em voo sobrescreva o estado."""
+        with self._write_lock:
+            self._write_seq += 1
+
+    def _get_write_seq(self) -> int:
+        with self._write_lock:
+            return self._write_seq
+
+    def _ensure_connected(self) -> bool:
+        if self._pulse is not None:
+            return True
+        try:
+            self._pulse = pulsectl.Pulse("peek-volume")
+            print("[PEEK:Audio] Conectado ao PulseAudio.")
+            return True
+        except Exception as e:
+            print(f"[PEEK:Audio] Falha ao conectar ao PulseAudio: {e}")
+            self._pulse = None
+            return False
+
     @Slot()
     def start(self) -> None:
         """Inicializa a conexão com PulseAudio e o timer de polling.
 
         Chamado automaticamente quando a thread inicia (via QThread.started).
         """
-        try:
-            self._pulse = pulsectl.Pulse("peek-volume")
-        except Exception as e:
-            print(f"[PEEK:Audio] Falha ao conectar ao PulseAudio: {e}")
-            return
-
-        print("[PEEK:Audio] Conectado ao PulseAudio.")
-
-        self._timer = QTimer()
+        self._timer = QTimer(self)
         self._timer.setInterval(POLL_INTERVAL_MS)
         self._timer.timeout.connect(self._poll)
-        self._timer.start()
 
-        # Leitura inicial
-        self._poll()
+        if self._ensure_connected():
+            self._poll()
+
+        if self._polling_active:
+            self._timer.start()
+
+    @Slot(bool)
+    def set_polling_active(self, active: bool) -> None:
+        """Ativa (com refresh imediato) ou pausa o polling na AudioThread."""
+        self._polling_active = bool(active)
+        if active:
+            self._poll()
+            if self._timer is not None and not self._timer.isActive():
+                self._timer.start()
+        else:
+            if self._timer is not None and self._timer.isActive():
+                self._timer.stop()
 
     @Slot()
     def stop(self) -> None:
         """Para o timer e fecha a conexão."""
+        self._polling_active = False
         if self._timer:
             self._timer.stop()
         if self._pulse:
-            self._pulse.close()
+            try:
+                self._pulse.close()
+            except Exception:
+                pass
             self._pulse = None
 
     def _poll(self) -> None:
         """Lê o estado atual do PulseAudio e emite sinais se mudou."""
-        if not self._pulse:
+        if not self._ensure_connected():
             return
 
+        seq_before = self._get_write_seq()
         try:
-            self._poll_master()
-            self._poll_apps()
-            self._poll_mic()
+            self._poll_master(seq_before)
+            self._poll_apps(seq_before)
+            self._poll_mic(seq_before)
+            self.sync_completed.emit()
+        except (pulsectl.PulseError, OSError) as e:
+            print(f"[PEEK:Audio] Conexão PulseAudio perdida ({e}); reconectará sob demanda.")
+            try:
+                if self._pulse is not None:
+                    self._pulse.close()
+            except Exception:
+                pass
+            self._pulse = None
         except Exception:
-            print(f"[PEEK:Audio] Erro no polling:")
+            print("[PEEK:Audio] Erro no polling:")
             traceback.print_exc()
 
-    def _poll_master(self) -> None:
+    def _poll_master(self, seq_before: int | None = None) -> None:
         """Lê volume e mute do sink padrão."""
         assert self._pulse is not None
 
@@ -154,6 +200,9 @@ class _AudioWorker(QObject):
             self._mono_base_sink = default_name
 
         sinks = self._pulse.sink_list()
+        if seq_before is not None and self._get_write_seq() != seq_before:
+            return
+
         active_hw_name = self._mono_base_sink if self._is_mono else default_name
         self._sinks_cache = [
             {
@@ -191,21 +240,31 @@ class _AudioWorker(QObject):
             self._last_master_mute = muted
             self.master_mute_changed.emit(muted)
 
-    def _poll_apps(self) -> None:
+    def _poll_apps(self, seq_before: int | None = None) -> None:
         """Lê volumes dos sink inputs (aplicativos)."""
         assert self._pulse is not None
 
         inputs = self._pulse.sink_input_list()
+        if seq_before is not None and self._get_write_seq() != seq_before:
+            return
+
         apps: list[dict[str, Any]] = []
 
         for si in inputs:
-            name = si.proplist.get("application.name", si.name or "?")
+            props = si.proplist or {}
+            name = props.get("application.name", si.name or "?")
+            raw_pid = str(props.get("application.process.id", "") or "").strip()
+            pid = int(raw_pid) if raw_pid.isdigit() else 0
             vol_avg = sum(si.volume.values) / len(si.volume.values)
             vol_pct = max(0, min(100, round(vol_avg * 100)))
 
             apps.append({
                 "index": si.index,
                 "name": name,
+                "icon_name": props.get("application.icon_name", "") or props.get("media.icon_name", "") or "",
+                "app_id": props.get("application.id", "") or props.get("pipewire.access.portal.app_id", "") or "",
+                "binary": props.get("application.process.binary", "") or "",
+                "pid": pid,
                 "volume": vol_pct,
                 "mute": bool(si.mute),
             })
@@ -215,13 +274,16 @@ class _AudioWorker(QObject):
             self._last_apps = apps
             self.app_volumes_changed.emit(apps)
 
-    def _poll_mic(self) -> None:
+    def _poll_mic(self, seq_before: int | None = None) -> None:
         """Lê o estado de mute da source padrão (microfone)."""
         assert self._pulse is not None
         try:
             server_info = self._pulse.server_info()
             default_src = server_info.default_source_name
             sources = self._pulse.source_list()
+            if seq_before is not None and self._get_write_seq() != seq_before:
+                return
+
             self._sources_cache = [
                 {
                     "name": src.name,
@@ -239,6 +301,8 @@ class _AudioWorker(QObject):
                         self._last_mic_mute = muted
                         self.mic_mute_changed.emit(muted)
                     break
+        except (pulsectl.PulseError, OSError):
+            raise
         except Exception:
             pass  # source pode não estar disponível em todos os sistemas
 
@@ -546,6 +610,8 @@ class AudioClient(QObject):
     master_mute_changed   = Signal(bool)
     app_volumes_changed   = Signal(list)
     mic_mute_changed      = Signal(bool)  # estado de mute do microfone
+    sync_completed        = Signal()
+    _req_set_polling      = Signal(bool)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -561,6 +627,11 @@ class AudioClient(QObject):
         self._worker.master_mute_changed.connect(self.master_mute_changed)
         self._worker.app_volumes_changed.connect(self.app_volumes_changed)
         self._worker.mic_mute_changed.connect(self.mic_mute_changed)
+        self._worker.sync_completed.connect(self.sync_completed)
+        self._req_set_polling.connect(
+            self._worker.set_polling_active,
+            Qt.ConnectionType.QueuedConnection,
+        )
 
         # Thread lifecycle
         self._thread.started.connect(self._worker.start)
@@ -570,48 +641,65 @@ class AudioClient(QObject):
         # Inicia a thread
         self._thread.start()
 
+    def on_overlay_opening(self) -> None:
+        """Dispara refresh assíncrono imediato e retoma polling enquanto visível."""
+        self._req_set_polling.emit(True)
+
+    def on_overlay_hidden(self) -> None:
+        """Pausa o polling periódico na AudioThread quando o overlay está oculto."""
+        self._req_set_polling.emit(False)
+
+    def is_polling_active(self) -> bool:
+        return self._worker._polling_active
+
     # ── Slots públicos (chamados pela UI na thread principal) ────────
 
     @Slot(int)
     def set_master_volume(self, value: int) -> None:
         """Define o volume master (0–100). Thread-safe."""
-        # Invoca o slot do worker na thread dele
+        self._worker.mark_user_write()
         self._worker.set_master_volume(value)
 
     @Slot()
     def toggle_master_mute(self) -> None:
         """Alterna mute master. Thread-safe."""
+        self._worker.mark_user_write()
         self._worker.toggle_master_mute()
 
     @Slot(int, int)
     def set_app_volume(self, index: int, value: int) -> None:
         """Define o volume de um aplicativo pelo index (0-100). Thread-safe."""
-        # Invoca via metacall para garantir thread-safety
+        self._worker.mark_user_write()
         self._worker.set_app_volume(index, value)
 
     @Slot(int)
     def toggle_stream_mute(self, index: int) -> None:
         """Alterna mute de um sink input específico. Thread-safe."""
+        self._worker.mark_user_write()
         self._worker.toggle_stream_mute(index)
 
     @Slot()
     def toggle_mic_mute(self) -> None:
         """Alterna mute da source padrão (microfone). Thread-safe."""
+        self._worker.mark_user_write()
         self._worker.toggle_mic_mute()
 
     @Slot()
     def cycle_default_sink(self) -> None:
         """Avança para a próxima saída de áudio e move os streams. Thread-safe."""
+        self._worker.mark_user_write()
         self._worker.cycle_default_sink()
 
     @Slot(str)
     def set_default_sink(self, sink_name: str) -> None:
         """Seleciona a saída de áudio padrão pelo nome. Thread-safe."""
+        self._worker.mark_user_write()
         self._worker.set_default_sink(sink_name)
 
     @Slot(str)
     def set_default_source(self, source_name: str) -> None:
         """Seleciona a entrada de áudio (mic) padrão pelo nome. Thread-safe."""
+        self._worker.mark_user_write()
         self._worker.set_default_source(source_name)
 
     def get_sinks(self) -> list[dict[str, Any]]:
@@ -637,11 +725,13 @@ class AudioClient(QObject):
     @Slot(float)
     def set_master_balance(self, balance: float) -> None:
         """Define o balanço L/R master (-1.0 a 1.0). Thread-safe."""
+        self._worker.mark_user_write()
         self._worker.set_master_balance(balance)
 
     @Slot(bool)
     def set_mono_mode(self, enabled: bool) -> None:
         """Ativa/desativa o downmix Mono via module-remap-sink. Thread-safe."""
+        self._worker.mark_user_write()
         self._worker.set_mono_mode(enabled)
 
     def stop(self) -> None:

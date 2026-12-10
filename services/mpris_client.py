@@ -55,6 +55,7 @@ class MprisClient(QObject):
     player_name_changed = Signal(str)
     position_changed = Signal("qlonglong")
     duration_changed = Signal("qlonglong")
+    sync_completed = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -63,6 +64,8 @@ class MprisClient(QObject):
         self._player_service: str = ""
         self._player_iface: QDBusInterface | None = None
         self._signal_connected: bool = False
+        self._overlay_visible: bool = True
+        self._dirty_while_hidden: bool = False
 
         # Cache para só emitir sinais quando houver mudança real
         self._last_title: str = ""
@@ -73,16 +76,14 @@ class MprisClient(QObject):
         self._last_player_name: str = ""
         self._preferred_service: str = ""
 
-        # Timer de fallback para redescoberta (não para polling de estado)
+        # Timer de fallback para redescoberta (ativo apenas enquanto o overlay estiver visível)
         self._rediscover_timer = QTimer(self)
         self._rediscover_timer.setInterval(REDISCOVER_INTERVAL_MS)
         self._rediscover_timer.timeout.connect(self._try_rediscover)
         self._rediscover_timer.start()
-        
+
         # Procura um player logo na inicialização
         self._discover_player()
-        if not self._player_service:
-            self._rediscover_timer.start()
 
     # ── Descoberta de player ─────────────────────────────────────────
 
@@ -261,18 +262,52 @@ class MprisClient(QObject):
 
         self._last_track_id = ""
 
-        # Inicia redescoberta periódica
-        self._rediscover_timer.start()
+        # Inicia redescoberta periódica apenas se o overlay estiver visível
+        if self._overlay_visible and not self._rediscover_timer.isActive():
+            self._rediscover_timer.start()
 
     def _try_rediscover(self) -> None:
         """Callback do timer de fallback: tenta encontrar um novo player."""
+        if not self._overlay_visible:
+            self._rediscover_timer.stop()
+            return
         self._discover_player()
+
+    # ── Ciclo de visibilidade (sob demanda) ──────────────────────────
+
+    def on_overlay_hidden(self) -> None:
+        """Suspende redescoberta periódica enquanto o overlay está oculto."""
+        self._overlay_visible = False
+        self._rediscover_timer.stop()
+
+    def on_overlay_opening(self) -> None:
+        """Reativa redescoberta e sincroniza imediatamente player/estado/posição."""
+        self._overlay_visible = True
+        self._dirty_while_hidden = False
+
+        prev_service = self._player_service
+        self._discover_player()
+
+        if self._player_service:
+            if self._player_service == prev_service:
+                self._refresh_state()
+                self._poll_position()
+            elif not self._last_is_playing:
+                self._poll_position()
+
+        if not self._rediscover_timer.isActive():
+            self._rediscover_timer.start()
+
+        self.sync_completed.emit()
 
     # ── Atualização de estado (event-driven) ─────────────────────────
 
     @Slot("qlonglong")
     def _on_seeked(self, position_us: int) -> None:
         """Callback do signal Seeked do MPRIS (enviado em microsegundos)."""
+        if not self._overlay_visible:
+            self._dirty_while_hidden = True
+            return
         self.position_changed.emit(position_us)
 
     @Slot()
@@ -281,6 +316,9 @@ class MprisClient(QObject):
         Ignora o payload (PySide6 não desempacota a{sv}).
         Apenas re-lê o estado via os métodos que funcionam.
         """
+        if not self._overlay_visible:
+            self._dirty_while_hidden = True
+            return
         self._refresh_state()
 
     def _refresh_state(self, force_emit: bool = False) -> None:
