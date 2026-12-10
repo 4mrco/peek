@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import ClassInfo, QObject, QPoint, QTimer, Slot, Qt
+from PySide6.QtCore import ClassInfo, QCoreApplication, QObject, QPoint, QTimer, Slot, Qt
 
 from core.config import load_config
 from core.dbus_service import register_dbus_service
@@ -16,6 +16,7 @@ from core.dbus_service import register_dbus_service
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QWidget
 
+    from core.plugins.manager import PluginManager
     from services.art_downloader import ArtDownloader
     from services.audio_client import AudioClient
     from services.mpris_client import MprisClient
@@ -50,6 +51,7 @@ class Controller(QObject):
         self._is_service_active: bool = True  # Estado do serviço (pode ser pausado via GUI)
         self._menu_open: bool = False
         self._config: dict = load_config()
+        self._plugin_manager: PluginManager | None = None
 
         # Timer de auto-hide: ativado quando o mouse SAI da sidebar
         self._hide_timer = QTimer(self)
@@ -65,43 +67,51 @@ class Controller(QObject):
         self._survival_timer.timeout.connect(self._do_slide_out)
 
     def _ensure_initialized(self) -> None:
-        """Instancia âncora, sidebar, workers e conecta sinais na primeira demanda."""
+        """Instancia âncora (fallback), sidebar, workers e conecta sinais na primeira demanda."""
         if self._initialized:
             return
 
         from PySide6.QtGui import QGuiApplication
         from PySide6.QtWidgets import QWidget
 
+        from core.layer_shell import is_layer_shell_available
+        from core.plugins.manager import PluginManager
         from services.art_downloader import ArtDownloader
         from services.audio_client import AudioClient
         from services.mpris_client import MprisClient
         from ui.sidebar_window import SidebarWindow
 
-        # Workaround para Qt.ToolTip no Wayland: A sidebar precisa de uma janela
-        # raiz real (xdg-toplevel) para agir como âncora (transient parent),
-        # senão o QPA falha em mapear o popup ("Failed to create popup").
-        # SplashScreen: o protocolo XDG Wayland garante que splash screens
-        # nunca geram entrada na taskbar — sem fallback de gerenciamento.
-        self._anchor = QWidget()
-        self._anchor.setWindowFlags(
-            Qt.WindowType.Tool
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowTransparentForInput
-        )
-        self._anchor.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._anchor.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self._anchor.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        if is_layer_shell_available():
+            self._anchor = None
+            self._sidebar = SidebarWindow(parent=None, use_layer_shell=True)
+            print("[PEEK:Daemon] Sidebar em modo LayerShell (LayerOverlay, sem foco).")
+        else:
+            # Fallback para ambientes sem LayerShellQt: âncora invisível para Qt.ToolTip
+            self._anchor = QWidget()
+            self._anchor.setWindowFlags(
+                Qt.WindowType.Tool
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowTransparentForInput
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+            )
+            self._anchor.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+            self._anchor.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self._anchor.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
-        # Força a âncora a ter o tamanho exato da tela.
-        # Assim, quando o KWin a centralizar, o (0,0) local será o (0,0) global.
-        screen = QGuiApplication.primaryScreen()
-        if screen is not None:
-            self._anchor.setGeometry(screen.availableGeometry())
-        self._anchor.hide()  # Inicia oculta no background (taskbar limpa)
+            screen = QGuiApplication.primaryScreen()
+            if screen is not None:
+                self._anchor.setGeometry(screen.availableGeometry())
+            self._anchor.hide()  # Inicia oculta no background (taskbar limpa)
 
-        self._sidebar = SidebarWindow(self._anchor)
-        self._sidebar.hidden_fully.connect(self._anchor.hide)
+            self._sidebar = SidebarWindow(self._anchor, use_layer_shell=False)
+            self._sidebar.hidden_fully.connect(self._anchor.hide)
+
         self._apply_config_to_sidebar()
+        self._plugin_manager = PluginManager(self._sidebar, self)
+        self._plugin_manager.sync_config(
+            self._config["enabled_plugins"],
+            self._config["plugin_settings"],
+        )
         self._mpris = MprisClient(self)
         self._art_downloader = ArtDownloader(self)
         self._audio = AudioClient(self)
@@ -121,6 +131,12 @@ class Controller(QObject):
         self._sidebar.mouse_left.connect(self._schedule_hide)
         self._sidebar.menu_opened.connect(self._on_menu_opened)
         self._sidebar.menu_closed.connect(self._on_menu_closed)
+        self._sidebar.hidden_fully.connect(self._on_overlay_hidden)
+        app = QCoreApplication.instance()
+        if app is not None:
+            if self._plugin_manager is not None:
+                app.aboutToQuit.connect(self._plugin_manager.teardown_all)
+            app.aboutToQuit.connect(self._audio.stop)
         self._sidebar.output_menu_requested.connect(self._on_output_menu_requested)
         self._sidebar.mic_menu_requested.connect(self._on_mic_menu_requested)
         self._sidebar.player_menu_requested.connect(self._on_player_menu_requested)
@@ -225,9 +241,13 @@ class Controller(QObject):
         self._survival_timer.stop()
 
     def _on_menu_closed(self) -> None:
-        """Libera a trava após fechar o QMenu e agenda hide se ainda visível."""
+        """Libera a trava após fechar o popup; só agenda hide se cursor não estiver dentro."""
         self._menu_open = False
-        if self._sidebar is not None and self._sidebar.is_visible:
+        if (
+            self._sidebar is not None
+            and self._sidebar.is_visible
+            and not self._sidebar.is_pointer_inside_surface()
+        ):
             self._hide_timer.start()
 
     def _on_mouse_entered(self) -> None:
@@ -249,6 +269,50 @@ class Controller(QObject):
         if self._sidebar is not None:
             self._sidebar.slide_out()
 
+    def _sync_mpris_on_open(self) -> None:
+        if self._sidebar is not None and self._sidebar.is_visible and self._mpris is not None:
+            self._mpris.on_overlay_opening()
+
+    def _on_overlay_hidden(self) -> None:
+        """Suspende timers e polling periódico quando a sidebar está totalmente oculta."""
+        if self._sidebar is not None and self._sidebar.is_visible:
+            return
+        self._hide_timer.stop()
+        self._survival_timer.stop()
+        if self._sidebar is not None and not self._sidebar.has_open_menu():
+            self._menu_open = False
+        if self._sidebar is not None:
+            self._sidebar.media_player.set_overlay_visible(False)
+        if self._audio is not None:
+            self._audio.on_overlay_hidden()
+        if self._mpris is not None:
+            self._mpris.on_overlay_hidden()
+        if self._plugin_manager is not None:
+            self._plugin_manager.on_overlay_hidden()
+
+    def _open_overlay(self) -> None:
+        """Fluxo unificado de abertura (usado por Toggle e SlideIn)."""
+        was_initialized = self._initialized
+        self._ensure_initialized()
+        assert self._sidebar is not None
+        self._hide_timer.stop()
+
+        if was_initialized and self._audio is not None:
+            self._audio.on_overlay_opening()
+
+        if self._anchor is not None:
+            self._anchor.show()  # Mostra a âncora antes da animação (modo fallback)
+        self._sidebar.slide_in()
+        self._sidebar.media_player.set_overlay_visible(True)
+
+        if self._plugin_manager is not None:
+            self._plugin_manager.on_overlay_shown()
+
+        if was_initialized and self._mpris is not None:
+            QTimer.singleShot(0, self._sync_mpris_on_open)
+
+        self._survival_timer.start()  # Arma o timer de sobrevivência
+
     # ── API pública — exposta diretamente no D-Bus ────────────────────
 
     @Slot()
@@ -256,28 +320,19 @@ class Controller(QObject):
         """Alterna visibilidade da sidebar (bloqueado se serviço pausado)."""
         if not self._is_service_active:
             return
-        self._ensure_initialized()
-        assert self._sidebar is not None and self._anchor is not None
-        if self._sidebar.is_visible:
+        if self._initialized and self._sidebar is not None and self._sidebar.is_visible:
             self._hide_timer.stop()
             self._survival_timer.stop()
             self._sidebar.slide_out()
         else:
-            self._anchor.show()  # Mostra a âncora antes da animação
-            self._sidebar.slide_in()
-            self._survival_timer.start()  # Arma o timer de sobrevivência
+            self._open_overlay()
 
     @Slot()
     def SlideIn(self) -> None:
         """Mostra a sidebar (bloqueado se serviço pausado)."""
         if not self._is_service_active:
             return
-        self._ensure_initialized()
-        assert self._sidebar is not None and self._anchor is not None
-        self._hide_timer.stop()
-        self._anchor.show()  # Mostra a âncora antes da animação
-        self._sidebar.slide_in()
-        self._survival_timer.start()  # Arma o timer de sobrevivência
+        self._open_overlay()
 
     @Slot()
     def SlideOut(self) -> None:
@@ -300,15 +355,22 @@ class Controller(QObject):
 
     @Slot()
     def ReloadConfig(self) -> None:  # noqa: N802
-        """Recarrega config.json e reaplica aparência/borda na sidebar."""
+        """Recarrega config.json e reaplica aparência/borda/Peeklets na sidebar."""
         self._config = load_config()
         self._apply_config_to_sidebar()
+        if self._plugin_manager is not None:
+            self._plugin_manager.sync_config(
+                self._config["enabled_plugins"],
+                self._config["plugin_settings"],
+            )
 
     @Slot(str, str, int)
     def PreviewAppearance(self, bg_color: str, primary_color: str, bg_opacity: int) -> None:  # noqa: N802
         """Aplica prévia em tempo real de aparência sem gravar em disco."""
         if self._sidebar is not None:
             self._sidebar.apply_appearance(bg_color, primary_color, bg_opacity)
+        if self._plugin_manager is not None:
+            self._plugin_manager.on_accent_color_changed(primary_color)
 
     @Slot(result=bool)
     def IsServiceActive(self) -> bool:  # noqa: N802

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- Minimalist chevron + underline pill for declarative JSON Glimpses -->
+  <polyline points="5.5,7.5 11.2,12 5.5,16.5"
+            fill="none" stroke="#eef2ff" stroke-width="2.1"
+            stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="12.5" y1="16.5" x2="18.8" y2="16.5"
+        stroke="#cdd6f4" stroke-opacity="0.45" stroke-width="2.1"
+        stroke-linecap="round"/>
+</svg>

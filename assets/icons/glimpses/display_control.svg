@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- Diagonal rays (subtle secondary depth) -->
+  <g stroke="#cdd6f4" stroke-opacity="0.40" stroke-width="2" stroke-linecap="round">
+    <line x1="5.6" y1="5.6" x2="7.1" y2="7.1"/>
+    <line x1="16.9" y1="16.9" x2="18.4" y2="18.4"/>
+    <line x1="18.4" y1="5.6" x2="16.9" y2="7.1"/>
+    <line x1="7.1" y1="16.9" x2="5.6" y2="18.4"/>
+  </g>
+  <!-- Cardinal rays (primary crisp) -->
+  <g stroke="#cdd6f4" stroke-opacity="0.88" stroke-width="2" stroke-linecap="round">
+    <line x1="12" y1="2.8" x2="12" y2="5.0"/>
+    <line x1="12" y1="19.0" x2="12" y2="21.2"/>
+    <line x1="2.8" y1="12" x2="5.0" y2="12"/>
+    <line x1="19.0" y1="12" x2="21.2" y2="12"/>
+  </g>
+  <!-- Core brightness orb -->
+  <circle cx="12" cy="12" r="4.2" fill="#eef2ff"/>
+</svg>

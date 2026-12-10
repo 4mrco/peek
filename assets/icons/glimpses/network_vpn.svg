@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- Outer arc (subtle) -->
+  <path d="M3.2 9.4 A12.6 12.6 0 0 1 20.8 9.4"
+        fill="none" stroke="#cdd6f4" stroke-opacity="0.36" stroke-width="2"
+        stroke-linecap="round"/>
+  <!-- Middle arc (medium) -->
+  <path d="M6.4 13.0 A8.2 8.2 0 0 1 17.6 13.0"
+        fill="none" stroke="#cdd6f4" stroke-opacity="0.70" stroke-width="2"
+        stroke-linecap="round"/>
+  <!-- Inner arc (bright) -->
+  <path d="M9.6 16.4 A3.8 3.8 0 0 1 14.4 16.4"
+        fill="none" stroke="#eef2ff" stroke-width="2"
+        stroke-linecap="round"/>
+  <!-- Core dot -->
+  <circle cx="12" cy="19.4" r="1.6" fill="#eef2ff"/>
+</svg>

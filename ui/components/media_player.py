@@ -82,6 +82,9 @@ class MediaPlayerWidget(QFrame):
         clear_art()
     """
 
+    MEDIA_WIDTH: int = 300
+    DETAILS_WIDTH: int = 192
+
     play_pause_clicked = Signal()
     next_clicked = Signal()
     previous_clicked = Signal()
@@ -91,15 +94,20 @@ class MediaPlayerWidget(QFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._is_playing: bool = False
+        self._overlay_visible: bool = False
         self._current_pos_s: int = 0
+        self._pos_anchor_s: int = 0
+        self._pos_anchor_mono: float | None = None
         self._duration_s: int = 0
         self._last_seek_time: float = 0.0  # Marcação temporal do último seek do usuário
         self._accent_color: str = "#cba6f7"
-        
+        self._full_player_name: str = ""
+        self._full_artist: str = "—"
+
         self._local_pos_timer = QTimer(self)
         self._local_pos_timer.setInterval(1000)
         self._local_pos_timer.timeout.connect(self._on_local_tick)
-        
+
         self._setup_ui()
         self._connect_buttons()
 
@@ -107,10 +115,10 @@ class MediaPlayerWidget(QFrame):
         self.setObjectName("MediaPlayerWidget")
         self.setStyleSheet(self._stylesheet(self._accent_color))
 
-        # Card abraça o conteúdo: expande horizontalmente, fixo verticalmente
-        self.setMinimumWidth(300)
+        # Largura fixa para evitar esticamento horizontal com nomes/metadados longos
+        self.setFixedWidth(self.MEDIA_WIDTH)
         self.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
             QSizePolicy.Policy.Fixed,
         )
 
@@ -127,9 +135,10 @@ class MediaPlayerWidget(QFrame):
         self._section_prefix.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         
         # O ClickableLabel aceita formatação rich text
-        self._section_player = ClickableLabel("MÍDIA")
+        self._section_player = ClickableLabel("MÍDIA ›")
         self._section_player.setObjectName("sectionPlayerLabel")
         self._section_player.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self._section_player.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._section_player.leftClicked.connect(self._on_header_player_clicked)
         
         header_row.addWidget(self._section_prefix)
@@ -158,18 +167,20 @@ class MediaPlayerWidget(QFrame):
 
         self._title_label = MarqueeLabel("Nenhum player detectado")
         self._title_label.setObjectName("trackTitle")
-        self._title_label.setFixedHeight(20)
+        self._title_label.setFixedSize(self.DETAILS_WIDTH, 20)
         details_col.addWidget(self._title_label)
 
         self._artist_label = QLabel("—")
         self._artist_label.setObjectName("trackArtist")
         self._artist_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self._artist_label.setWordWrap(True)
+        self._artist_label.setWordWrap(False)
+        self._artist_label.setFixedWidth(self.DETAILS_WIDTH)
         self._artist_label.setContentsMargins(0, 0, 0, 4)
         details_col.addWidget(self._artist_label)
 
         # ── Seek Bar ─────────────────────────────────────────────────
         self._seek_slider = _SeekSlider()
+        self._seek_slider.setMaximumWidth(self.DETAILS_WIDTH)
         # sliderMoved: resposta visual imediata durante o drag (atualiza timer)
         self._seek_slider.sliderMoved.connect(self._on_slider_moved)
         # sliderReleased: único ponto de dispar o seek real (drag + clique)
@@ -191,9 +202,9 @@ class MediaPlayerWidget(QFrame):
         BTN_PLAY_W: int = 64
 
         self.ctrl_container = QWidget()
-        self.ctrl_container.setFixedHeight(BTN_H + 4)
+        self.ctrl_container.setFixedSize(self.DETAILS_WIDTH, BTN_H + 4)
         self.ctrl_container.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
         )
 
         btn_layout = QHBoxLayout(self.ctrl_container)
@@ -222,6 +233,7 @@ class MediaPlayerWidget(QFrame):
 
         content_row.addLayout(details_col)
         main_layout.addLayout(content_row)
+        self.update_player_name("")
 
     def _connect_buttons(self) -> None:
         """Conecta cliques dos botões aos sinais internos da UI."""
@@ -259,32 +271,94 @@ class MediaPlayerWidget(QFrame):
 
     @Slot(str, str)
     def update_track(self, title: str, artist: str) -> None:
-        """Atualiza título e artista exibidos."""
+        """Atualiza título e artista exibidos sem esticar horizontalmente."""
         if not title:
             self._title_label.setText("Nenhum player detectado")
+            self._full_artist = "—"
             self._artist_label.setText("—")
-        else:
-            self._title_label.setText(title)
-            self._artist_label.setText(artist or "Artista desconhecido")
+            self._artist_label.setToolTip("")
+            self._current_pos_s = 0
+            self._pos_anchor_s = 0
+            self._pos_anchor_mono = None
+            self._local_pos_timer.stop()
+            return
+
+        self._title_label.setText(title)
+        artist_text = artist or "Artista desconhecido"
+        self._full_artist = artist_text
+        elided = self._artist_label.fontMetrics().elidedText(
+            artist_text,
+            Qt.TextElideMode.ElideRight,
+            self.DETAILS_WIDTH,
+        )
+        self._artist_label.setText(elided)
+        self._artist_label.setToolTip(artist_text if elided != artist_text else "")
+
+    def _elide_player_name(self, name: str) -> None:
+        self._full_player_name = name.strip()
+        header_budget = self.MEDIA_WIDTH - 20
+        prefix_fm = self._section_prefix.fontMetrics()
+        prefix_text = self._section_prefix.text()
+        prefix_w = max(
+            self._section_prefix.sizeHint().width(),
+            prefix_fm.horizontalAdvance(prefix_text) + len(prefix_text),
+        )
+        fm = self._section_player.fontMetrics()
+        chevron = " ›"
+        chevron_w = fm.horizontalAdvance(chevron) + 4
+        avail_w = max(40, header_budget - prefix_w - 4)
+        self._section_player.setMaximumWidth(avail_w)
+
+        if not self._full_player_name:
+            self._section_player.setText("MÍDIA ›")
+            self._section_player.setToolTip("")
+            return
+
+        upper_name = self._full_player_name.upper()
+        elided = fm.elidedText(
+            upper_name,
+            Qt.TextElideMode.ElideRight,
+            max(20, avail_w - chevron_w),
+        )
+        self._section_player.setText(f"{elided}{chevron}")
+        self._section_player.setToolTip(self._full_player_name)
 
     @Slot(str)
     def update_player_name(self, name: str) -> None:
-        """Atualiza o nome do player exibido na seção superior."""
-        if not name:
-            self._section_player.setText("MÍDIA ›")
-        else:
-            self._section_player.setText(f"{name.upper()} ›")
+        """Atualiza o nome do player exibido na seção superior com elisão."""
+        self._elide_player_name(name)
 
     @Slot(bool)
     def update_playback_state(self, is_playing: bool) -> None:
         """Atualiza ícone do botão play/pause e gerencia timer de extrapolação."""
         self._is_playing = is_playing
         self._btn_play.setText("⏸" if is_playing else "▶")
-        
+
         if is_playing:
-            self._local_pos_timer.start()
+            self._pos_anchor_s = self._current_pos_s
+            self._pos_anchor_mono = time.monotonic()
+            if self._overlay_visible:
+                self._local_pos_timer.start()
+        else:
+            self._pos_anchor_mono = None
+            self._local_pos_timer.stop()
+
+    def set_overlay_visible(self, visible: bool) -> None:
+        """Sincroniza timers de mídia (marquee e posição local) com a visibilidade do overlay."""
+        self._title_label.set_active(visible)
+        if visible == self._overlay_visible:
+            return
+        self._overlay_visible = visible
+        if visible:
+            if self._is_playing and self._pos_anchor_mono is not None:
+                elapsed = max(0, int(time.monotonic() - self._pos_anchor_mono))
+                self._set_current_pos_internal(self._pos_anchor_s + elapsed)
+            if self._is_playing and not self._local_pos_timer.isActive():
+                self._local_pos_timer.start()
         else:
             self._local_pos_timer.stop()
+            self._pos_anchor_s = self._current_pos_s
+            self._pos_anchor_mono = time.monotonic() if self._is_playing else None
 
     @Slot(QPixmap)
     def update_art(self, pixmap: QPixmap) -> None:
@@ -336,6 +410,8 @@ class MediaPlayerWidget(QFrame):
         """Ao soltar: dispara o seek real e arma a trava anti-snapback."""
         val = self._seek_slider.value()
         self._current_pos_s = val           # Atualiza o estado interno p/ o timer local não fazer snapback
+        self._pos_anchor_s = val
+        self._pos_anchor_mono = time.monotonic() if self._is_playing else None
         self._last_seek_time = time.time()  # Arma a trava
         self.seek_requested.emit(val)
 
@@ -350,6 +426,8 @@ class MediaPlayerWidget(QFrame):
             return
             
         sec = max(0, pos_us // 1_000_000)
+        self._pos_anchor_s = sec
+        self._pos_anchor_mono = time.monotonic() if self._is_playing else None
         self._set_current_pos_internal(sec)
 
     def _on_local_tick(self) -> None:
@@ -630,56 +708,122 @@ class _SeekSlider(QSlider):
         """)
 
 class MarqueeLabel(QWidget):
-    """Widget de texto deslizante (Marquee) para títulos longos."""
-    
+    """Widget de texto deslizante (Marquee) para títulos longos, ativo apenas quando visível."""
+
     def __init__(self, text: str = "", parent=None) -> None:
         super().__init__(parent)
         self._text = text
         self._offset = 0
         self._state = "PAUSED_START"
+        self._active: bool = False
+
         self._timer = QTimer(self)
+        self._timer.setInterval(50)
         self._timer.timeout.connect(self._update_marquee)
-        
-        QTimer.singleShot(3000, self._start_scrolling)
-        
-    def setText(self, text: str) -> None: # noqa: N802
+
+        self._pause_timer = QTimer(self)
+        self._pause_timer.setSingleShot(True)
+        self._pause_timer.setInterval(3000)
+        self._pause_timer.timeout.connect(self._on_pause_timeout)
+
+    def _needs_scroll(self) -> bool:
+        if not self._text or self.width() <= 0:
+            return False
+        from PySide6.QtGui import QFontMetrics
+        fm = QFontMetrics(self.font())
+        return fm.horizontalAdvance(self._text) > self.width()
+
+    def set_active(self, active: bool) -> None:
+        """Ativa ou pausa a animação conforme a visibilidade efetiva do overlay."""
+        if not active:
+            self._active = False
+            self._timer.stop()
+            self._pause_timer.stop()
+            self._offset = 0
+            self._state = "PAUSED_START"
+            return
+
+        if self._active:
+            return
+        self._active = True
+        self._offset = 0
+        self._state = "PAUSED_START"
+        self.update()
+        if self.isVisible() and self._needs_scroll():
+            self._pause_timer.start()
+
+    def setText(self, text: str) -> None:  # noqa: N802
         if self._text != text:
             self._text = text
             self._offset = 0
             self._state = "PAUSED_START"
             self._timer.stop()
+            self._pause_timer.stop()
             self.update()
-            QTimer.singleShot(3000, self._start_scrolling)
-            
+            if self._active and self.isVisible() and self._needs_scroll():
+                self._pause_timer.start()
+
+    def _on_pause_timeout(self) -> None:
+        if not self._active or not self.isVisible():
+            self._timer.stop()
+            self._pause_timer.stop()
+            return
+        if self._state == "PAUSED_START":
+            self._start_scrolling()
+        elif self._state == "PAUSED_END":
+            self._reset_position()
+
     def _start_scrolling(self) -> None:
+        if not self._active or not self.isVisible() or not self._needs_scroll():
+            return
         self._state = "SCROLLING"
-        self._timer.start(50)
-        
+        if not self._timer.isActive():
+            self._timer.start()
+
     def _update_marquee(self) -> None:
+        if not self._active or not self.isVisible():
+            self._timer.stop()
+            self._pause_timer.stop()
+            return
         if self._state == "SCROLLING":
             from PySide6.QtGui import QFontMetrics
             fm = QFontMetrics(self.font())
             text_width = fm.horizontalAdvance(self._text)
-            
+
             if text_width <= self.width():
                 self._timer.stop()
                 self._offset = 0
+                self._state = "PAUSED_START"
                 self.update()
                 return
-                
+
             self._offset -= 1
             if abs(self._offset) > (text_width - self.width() + 20):
                 self._state = "PAUSED_END"
                 self._timer.stop()
-                QTimer.singleShot(3000, self._reset_position)
-                
+                self._pause_timer.start()
+
             self.update()
-            
+
     def _reset_position(self) -> None:
         self._offset = 0
-        self.update()
         self._state = "PAUSED_START"
-        QTimer.singleShot(3000, self._start_scrolling)
+        self.update()
+        if self._active and self.isVisible() and self._needs_scroll():
+            self._pause_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._timer.stop()
+        self._pause_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._active and self._needs_scroll():
+            if not self._timer.isActive() and not self._pause_timer.isActive():
+                self._offset = 0
+                self._state = "PAUSED_START"
+                self._pause_timer.start()
         
     def paintEvent(self, event: QPaintEvent) -> None: # noqa: N802
         from PySide6.QtGui import QPainter, QColor

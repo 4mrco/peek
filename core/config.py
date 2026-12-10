@@ -16,11 +16,16 @@ VALID_TRIGGER_EDGES: dict[str, int] = {
     "TopLeft": 7,
 }
 
+PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+MAX_ENABLED_PLUGINS: int = 32
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "primary_color": "#cba6f7",
     "bg_color": "#1e1e2e",
     "bg_opacity": 92,
     "trigger_edge": "TopRight",
+    "enabled_plugins": [],
+    "plugin_settings": {},
 }
 
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
@@ -60,11 +65,34 @@ def sanitize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         else str(DEFAULT_CONFIG["trigger_edge"])
     )
 
+    enabled_plugins: list[str] = []
+    seen_plugins: set[str] = set()
+    raw_enabled = data.get("enabled_plugins")
+    if isinstance(raw_enabled, list):
+        for item in raw_enabled:
+            if not isinstance(item, str):
+                continue
+            pid = item.strip()
+            if PLUGIN_ID_RE.match(pid) and pid not in seen_plugins:
+                seen_plugins.add(pid)
+                enabled_plugins.append(pid)
+                if len(enabled_plugins) >= MAX_ENABLED_PLUGINS:
+                    break
+
+    plugin_settings: dict[str, dict[str, Any]] = {}
+    raw_settings = data.get("plugin_settings")
+    if isinstance(raw_settings, dict):
+        for key, val in raw_settings.items():
+            if isinstance(key, str) and PLUGIN_ID_RE.match(key) and isinstance(val, dict):
+                plugin_settings[key] = dict(val)
+
     return {
         "primary_color": primary_color,
         "bg_color": bg_color,
         "bg_opacity": bg_opacity,
         "trigger_edge": trigger_edge,
+        "enabled_plugins": enabled_plugins,
+        "plugin_settings": plugin_settings,
     }
 
 
@@ -77,7 +105,7 @@ def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
                 return sanitize_config(raw)
     except (OSError, json.JSONDecodeError, ValueError):
         pass
-    return dict(DEFAULT_CONFIG)
+    return sanitize_config(None)
 
 
 def save_config(updates: dict[str, Any], path: Path = CONFIG_PATH) -> dict[str, Any]:

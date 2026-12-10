@@ -20,7 +20,7 @@ from pathlib import Path
 from ui.components.clickable_icon import ClickableLabel
 from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, Qt, Signal, Slot, QTimer
 from PySide6.QtDBus import QDBusConnection, QDBusInterface
-from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
 
 from core.config import VALID_TRIGGER_EDGES, load_config, save_config
 from core.logger import LOG_PATH
+from core.plugins.registry import DECLARATIVE_PLUGINS_DIR, discover_all
 
 # ── Paleta Catppuccin Mocha ───────────────────────────────────────────────
 _BG_BASE     = "#1e1e2e"
@@ -257,7 +258,13 @@ class SlideSwitch(QWidget):
     def isChecked(self) -> bool:
         return self._checked
 
-    def setChecked(self, checked: bool) -> None:
+    def setChecked(self, checked: bool, animate: bool = True) -> None:
+        if not animate:
+            self._anim.stop()
+            self._checked = checked
+            self._thumb_x = 1.0 if checked else 0.0
+            self.update()
+            return
         if self._checked == checked:
             return
         self._checked = checked
@@ -316,6 +323,7 @@ class ControlCenter(QWidget):
         self._current_bg: str = self._config["bg_color"]
         self._current_opacity: int = int(self._config["bg_opacity"])
         self._current_edge: str = self._config["trigger_edge"]
+        self._enabled_plugins: list[str] = list(self._config["enabled_plugins"])
         self._service_active: bool = self._query_service_active()
         
         self._setup_window()
@@ -407,6 +415,9 @@ class ControlCenter(QWidget):
         # ── Card: Aparência ──────────────────────────────────────────────────
         root.addWidget(self._build_appearance_card())
 
+        # ── Card: Glimpses ───────────────────────────────────────────────────
+        root.addWidget(self._build_peeklets_card())
+
         # ── Card: Autostart ────────────────────────────────────────────────
         root.addWidget(self._build_autostart_card())
 
@@ -482,7 +493,7 @@ class ControlCenter(QWidget):
         row.addLayout(desc_col, 1)
 
         self._service_toggle = SlideSwitch()
-        self._service_toggle.setChecked(self._service_active)
+        self._service_toggle.setChecked(self._service_active, animate=False)
         self._service_toggle.toggled.connect(self._on_service_toggled)
         row.addWidget(self._service_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -585,7 +596,7 @@ class ControlCenter(QWidget):
         row.addLayout(desc_col, 1)
 
         self._autostart_toggle = SlideSwitch()
-        self._autostart_toggle.setChecked(self._is_autostart_enabled())
+        self._autostart_toggle.setChecked(self._is_autostart_enabled(), animate=False)
         self._autostart_toggle.toggled.connect(self._on_autostart_toggled)
         row.addWidget(self._autostart_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -744,11 +755,198 @@ class ControlCenter(QWidget):
         row.addLayout(desc_col, 1)
 
         self._theme_toggle = SlideSwitch()
-        self._theme_toggle.setChecked(False)
+        self._theme_toggle.setChecked(False, animate=False)
         row.addWidget(self._theme_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
 
         layout.addLayout(row)
         return card
+
+    def _build_peeklets_card(self) -> QFrame:
+        card = self._make_card()
+        layout = QVBoxLayout(card)
+        layout.setSpacing(12)
+
+        header_row = QHBoxLayout()
+        lbl = QLabel("GLIMPSES")
+        lbl.setObjectName("sectionLabel")
+        header_row.addWidget(lbl)
+        header_row.addStretch()
+
+        template_btn = QPushButton("＋ Modelo")
+        template_btn.setObjectName("btnRefresh")
+        template_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        template_btn.setToolTip("Cria um modelo JSON em ~/.config/peek/plugins/ e abre a pasta")
+        template_btn.clicked.connect(self._on_create_glimpse_template)
+        header_row.addWidget(template_btn)
+
+        reload_btn = QPushButton("↻ Recarregar declarativos")
+        reload_btn.setObjectName("btnRefresh")
+        reload_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reload_btn.clicked.connect(self._on_reload_peeklets)
+        header_row.addWidget(reload_btn)
+        layout.addLayout(header_row)
+
+        subtitle = QLabel("Micro-ferramentas opcionais na barra inferior do PEEK")
+        subtitle.setObjectName("settingDesc")
+        subtitle.setWordWrap(True)
+        layout.addWidget(subtitle)
+
+        self._peeklets_list_layout = QVBoxLayout()
+        self._peeklets_list_layout.setContentsMargins(0, 4, 0, 4)
+        self._peeklets_list_layout.setSpacing(10)
+        layout.addLayout(self._peeklets_list_layout)
+        self._refresh_peeklets_list()
+
+        hint = QLabel(f"Declarativos JSON: {DECLARATIVE_PLUGINS_DIR}")
+        hint.setObjectName("infoText")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        return card
+
+    def _refresh_peeklets_list(self) -> None:
+        while self._peeklets_list_layout.count():
+            item = self._peeklets_list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        descriptors = discover_all()
+        by_id = {d.id: d for d in descriptors}
+        self._enabled_plugins = [pid for pid in self._enabled_plugins if pid in by_id]
+
+        ordered = [by_id[pid] for pid in self._enabled_plugins if pid in by_id]
+        ordered.extend(d for d in descriptors if d.id not in self._enabled_plugins)
+
+        enabled_count = len(self._enabled_plugins)
+        for desc in ordered:
+            is_enabled = desc.id in self._enabled_plugins
+            pos_idx = self._enabled_plugins.index(desc.id) if is_enabled else -1
+
+            row_frame = QFrame()
+            row_frame.setObjectName("peekletRow")
+            row_layout = QHBoxLayout(row_frame)
+            row_layout.setContentsMargins(10, 8, 10, 8)
+            row_layout.setSpacing(10)
+
+            icon_lbl = QLabel()
+            icon_lbl.setFixedSize(18, 18)
+            icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ic = QIcon(desc.icon) if Path(desc.icon).expanduser().is_file() else QIcon.fromTheme(desc.icon)
+            if ic.isNull():
+                ic = QIcon.fromTheme("applications-other")
+            if not ic.isNull():
+                icon_lbl.setPixmap(ic.pixmap(18, 18, QIcon.Mode.Normal, QIcon.State.On))
+            else:
+                icon_lbl.setText("◈")
+            row_layout.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            text_col = QVBoxLayout()
+            text_col.setSpacing(2)
+            title_row = QHBoxLayout()
+            title_row.setSpacing(6)
+            name_lbl = QLabel(desc.name)
+            name_lbl.setObjectName("settingName")
+            title_row.addWidget(name_lbl)
+
+            tag_lbl = QLabel("Built-in" if desc.kind == "builtin" else "JSON")
+            tag_lbl.setObjectName("badgeSoon")
+            title_row.addWidget(tag_lbl)
+            title_row.addStretch()
+            text_col.addLayout(title_row)
+
+            desc_lbl = QLabel(desc.description or desc.id)
+            desc_lbl.setObjectName("settingDesc")
+            desc_lbl.setWordWrap(True)
+            text_col.addWidget(desc_lbl)
+            row_layout.addLayout(text_col, 1)
+
+            btn_up = QPushButton("↑")
+            btn_up.setObjectName("btnRefreshIcon")
+            btn_up.setFixedSize(26, 26)
+            btn_up.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_up.setEnabled(is_enabled and pos_idx > 0)
+            btn_up.clicked.connect(lambda _chk=False, pid=desc.id: self._on_peeklet_moved(pid, -1))
+            row_layout.addWidget(btn_up, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            btn_down = QPushButton("↓")
+            btn_down.setObjectName("btnRefreshIcon")
+            btn_down.setFixedSize(26, 26)
+            btn_down.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_down.setEnabled(is_enabled and 0 <= pos_idx < enabled_count - 1)
+            btn_down.clicked.connect(lambda _chk=False, pid=desc.id: self._on_peeklet_moved(pid, 1))
+            row_layout.addWidget(btn_down, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            toggle = SlideSwitch()
+            toggle.setChecked(is_enabled, animate=False)
+            toggle.toggled.connect(
+                lambda checked, pid=desc.id: self._on_peeklet_toggled(pid, checked)
+            )
+            row_layout.addWidget(toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            self._peeklets_list_layout.addWidget(row_frame)
+
+    @Slot()
+    def _on_reload_peeklets(self) -> None:
+        self._refresh_peeklets_list()
+        self._call_daemon("ReloadConfig")
+
+    @Slot()
+    def _on_create_glimpse_template(self) -> None:
+        DECLARATIVE_PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+        target = DECLARATIVE_PLUGINS_DIR / "exemplo_glimpse.json"
+        if not target.exists():
+            tpl = (
+                Path(__file__).resolve().parent.parent
+                / "docs"
+                / "examples"
+                / "glimpse_template.json"
+            )
+            if tpl.is_file():
+                shutil.copy2(tpl, target)
+            else:
+                target.write_text(
+                    '{\n  "schema_version": 1,\n  "id": "custom.exemplo",\n'
+                    '  "name": "Meu Glimpse",\n  "description": "Ação rápida",\n'
+                    '  "left_click": { "argv": ["notify-send", "PEEK", "Olá!"] }\n}\n',
+                    encoding="utf-8",
+                )
+        try:
+            subprocess.Popen(
+                ["xdg-open", str(DECLARATIVE_PLUGINS_DIR)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except FileNotFoundError:
+            pass
+        self._on_reload_peeklets()
+
+    def _on_peeklet_toggled(self, plugin_id: str, enabled: bool) -> None:
+        if enabled:
+            if plugin_id not in self._enabled_plugins:
+                self._enabled_plugins.append(plugin_id)
+        else:
+            self._enabled_plugins = [p for p in self._enabled_plugins if p != plugin_id]
+        self._config = save_config({"enabled_plugins": self._enabled_plugins})
+        self._enabled_plugins = list(self._config["enabled_plugins"])
+        self._refresh_peeklets_list()
+        self._call_daemon("ReloadConfig")
+
+    def _on_peeklet_moved(self, plugin_id: str, delta: int) -> None:
+        if plugin_id not in self._enabled_plugins:
+            return
+        idx = self._enabled_plugins.index(plugin_id)
+        target = idx + delta
+        if target < 0 or target >= len(self._enabled_plugins):
+            return
+        self._enabled_plugins[idx], self._enabled_plugins[target] = (
+            self._enabled_plugins[target],
+            self._enabled_plugins[idx],
+        )
+        self._config = save_config({"enabled_plugins": self._enabled_plugins})
+        self._enabled_plugins = list(self._config["enabled_plugins"])
+        self._refresh_peeklets_list()
+        self._call_daemon("ReloadConfig")
 
     @Slot(str)
     def _open_color_picker(self, color_type: str) -> None:
@@ -896,7 +1094,7 @@ class ControlCenter(QWidget):
         layout = QHBoxLayout()
         layout.setSpacing(12)
 
-        version = QLabel("PEEK v0.4 — KDE Plasma · Wayland")
+        version = QLabel("PEEK v0.5 — KDE Plasma · Wayland")
         version.setObjectName("footerText")
         layout.addWidget(version)
         layout.addStretch()
@@ -985,7 +1183,9 @@ class ControlCenter(QWidget):
             "Type=Application\n"
             "Name=PEEK Control Center\n"
             f"Exec=python3 {main_py}\n"
-            "Icon=peek-sidebar\n"
+            "Icon=peeksidebar\n"
+            "StartupNotify=false\n"
+            "X-KDE-StartupNotify=false\n"
             "StartupWMClass=peek-gui\n"
             "Categories=Utility;\n"
             "Actions=ToggleSidebar;\n"
@@ -1186,6 +1386,11 @@ class ControlCenter(QWidget):
                 background-color: {_BG_SURFACE};
                 border-radius: {_RADIUS};
                 padding: 16px;
+            }}
+            #peekletRow {{
+                background-color: {_BG_MANTLE};
+                border: 1px solid {_BG_OVERLAY};
+                border-radius: {_RADIUS_SM};
             }}
 
             /* ── Seções ── */

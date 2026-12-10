@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- Subtle left wings -->
+  <path d="M6.8 8.2 L12 12 L6.8 15.8"
+        fill="none" stroke="#cdd6f4" stroke-opacity="0.45" stroke-width="2"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Crisp geometric Bluetooth spine & right triangles -->
+  <path d="M12 3.5 L17.2 7.8 L12 12 L17.2 16.2 L12 20.5 Z"
+        fill="none" stroke="#eef2ff" stroke-width="2"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
