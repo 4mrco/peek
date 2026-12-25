@@ -35,6 +35,8 @@ class SystemSnapshot:
     fan_rpm: int | None
     uptime_s: int | None
     top_procs: list[tuple[str, float, float]]  # (name, cpu_pct, rss_mib)
+    swap_used_gib: float | None = None
+    swap_total_gib: float | None = None
 
 
 def parse_proc_stat_cpu(text: str) -> tuple[int, int] | None:
@@ -69,6 +71,26 @@ def parse_proc_meminfo(text: str) -> tuple[float, float] | None:
     total_kb = values["MemTotal"]
     avail_kb = values.get("MemAvailable", 0)
     used_kb = max(0, total_kb - avail_kb)
+    gib = 1024.0 * 1024.0
+    return used_kb / gib, total_kb / gib
+
+
+def parse_proc_swapinfo(text: str) -> tuple[float, float] | None:
+    """Retorna (used_gib, total_gib) de SwapTotal/SwapFree, ou None se sem Swap."""
+    values: dict[str, int] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        if key in ("SwapTotal", "SwapFree"):
+            parts = rest.strip().split()
+            if parts and parts[0].isdigit():
+                values[key] = int(parts[0])
+    total_kb = values.get("SwapTotal", 0)
+    if total_kb <= 0:
+        return None
+    free_kb = min(total_kb, max(0, values.get("SwapFree", 0)))
+    used_kb = total_kb - free_kb
     gib = 1024.0 * 1024.0
     return used_kb / gib, total_kb / gib
 
@@ -302,9 +324,13 @@ class SystemTelemetry:
         cpu_pct = self._read_cpu_pct()
         cpu_temp, gpu_temp, fan_rpm = self._read_hwmon_temps_and_fans()
         gpu_pct = self._read_gpu_pct()
-        mem = parse_proc_meminfo(self._read_text(Path("/proc/meminfo")) or "")
+        mem_text = self._read_text(Path("/proc/meminfo")) or ""
+        mem = parse_proc_meminfo(mem_text)
         ram_used = mem[0] if mem else None
         ram_total = mem[1] if mem else None
+        swap = parse_proc_swapinfo(mem_text)
+        swap_used = swap[0] if swap else None
+        swap_total = swap[1] if swap else None
         r_mbs, w_mbs = self._read_disk_rw()
         bat_pct, bat_status, bat_watts, bat_eta = self._read_battery()
         uptime_s = self._read_uptime()
@@ -316,6 +342,8 @@ class SystemTelemetry:
             gpu_temp_c=gpu_temp,
             ram_used_gib=ram_used,
             ram_total_gib=ram_total,
+            swap_used_gib=swap_used,
+            swap_total_gib=swap_total,
             disk_read_mb_s=r_mbs,
             disk_write_mb_s=w_mbs,
             bat_pct=bat_pct,
@@ -338,9 +366,20 @@ def format_hover_summary(snap: SystemSnapshot) -> str:
         if snap.ram_used_gib is not None and snap.ram_total_gib is not None
         else "—"
     )
+    has_swap = (
+        snap.swap_used_gib is not None
+        and snap.swap_total_gib is not None
+        and snap.swap_total_gib > 0
+    )
+    mem_line = (
+        f"RAM: {ram_s}  ·  Swap: {snap.swap_used_gib:.1f}/{snap.swap_total_gib:.1f} GiB"
+        if has_swap
+        else f"RAM: {ram_s}"
+    )
     lines = [
         f"CPU: {cpu_s}{ct_s}  ·  GPU: {gpu_s}{gt_s}",
-        f"RAM: {ram_s}  ·  Disco: R {snap.disk_read_mb_s:.1f} / W {snap.disk_write_mb_s:.1f} MB/s",
+        mem_line,
+        f"Disco: R {snap.disk_read_mb_s:.1f} / W {snap.disk_write_mb_s:.1f} MB/s",
     ]
     extra: list[str] = []
     if snap.bat_pct is not None:
