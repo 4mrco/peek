@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from core.plugins.manager import PluginManager
     from services.art_downloader import ArtDownloader
     from services.audio_client import AudioClient
+    from services.audio_visualizer import AudioVisualizer
     from services.mpris_client import MprisClient
     from ui.sidebar_window import SidebarWindow
 
@@ -48,6 +49,8 @@ class Controller(QObject):
         self._mpris: MprisClient | None = None
         self._art_downloader: ArtDownloader | None = None
         self._audio: AudioClient | None = None
+        self._visualizer: AudioVisualizer | None = None
+        self._last_is_playing: bool = False
         self._is_service_active: bool = True  # Estado do serviço (pode ser pausado via GUI)
         self._menu_open: bool = False
         self._config: dict = load_config()
@@ -78,6 +81,7 @@ class Controller(QObject):
         from core.plugins.manager import PluginManager
         from services.art_downloader import ArtDownloader
         from services.audio_client import AudioClient
+        from services.audio_visualizer import AudioVisualizer
         from services.mpris_client import MprisClient
         from ui.sidebar_window import SidebarWindow
 
@@ -115,8 +119,10 @@ class Controller(QObject):
         self._mpris = MprisClient(self)
         self._art_downloader = ArtDownloader(self)
         self._audio = AudioClient(self)
+        self._visualizer = AudioVisualizer(self)
 
         self._connect_signals()
+        self._apply_visualizer_config()
         self._initialized = True
         print("[PEEK:Daemon] UI e workers inicializados sob demanda.")
 
@@ -137,6 +143,8 @@ class Controller(QObject):
             if self._plugin_manager is not None:
                 app.aboutToQuit.connect(self._plugin_manager.teardown_all)
             app.aboutToQuit.connect(self._audio.stop)
+            if self._visualizer is not None:
+                app.aboutToQuit.connect(self._visualizer.stop)
         self._sidebar.output_menu_requested.connect(self._on_output_menu_requested)
         self._sidebar.mic_menu_requested.connect(self._on_mic_menu_requested)
         self._sidebar.player_menu_requested.connect(self._on_player_menu_requested)
@@ -159,6 +167,13 @@ class Controller(QObject):
         media.next_clicked.connect(self._mpris.next_track)
         media.previous_clicked.connect(self._mpris.previous_track)
         media.seek_requested.connect(self._mpris.set_position)
+
+        # MPRIS → AudioVisualizer (opcional, por player, sob demanda)
+        if self._visualizer is not None:
+            self._mpris.playback_state_changed.connect(self._on_visualizer_playback_state)
+            self._mpris.player_name_changed.connect(self._on_visualizer_player_changed)
+            self._visualizer.bands_updated.connect(media.update_spectrum)
+            self._visualizer.status_changed.connect(media.update_visualizer_status)
 
         # Audio (Backend) → UI
         vol_slider = self._sidebar.volume_slider
@@ -199,6 +214,36 @@ class Controller(QObject):
             if stream_name.lower() in active_player.lower() or active_player.lower() in stream_name.lower():
                 self._mpris.set_volume(vol_percent / 100.0)
 
+    def _apply_visualizer_config(self) -> None:
+        enabled = bool(self._config.get("visualizer_enabled", False))
+        if self._sidebar is not None:
+            self._sidebar.media_player.set_visualizer_enabled(enabled)
+        if self._visualizer is not None:
+            self._visualizer.set_enabled(enabled)
+            if self._mpris is not None:
+                self._visualizer.set_mpris_state(
+                    self._mpris.active_player_service,
+                    self._mpris.active_player_name,
+                    self._last_is_playing,
+                )
+
+    def _on_visualizer_playback_state(self, is_playing: bool) -> None:
+        self._last_is_playing = bool(is_playing)
+        if self._visualizer is not None and self._mpris is not None:
+            self._visualizer.set_mpris_state(
+                self._mpris.active_player_service,
+                self._mpris.active_player_name,
+                self._last_is_playing,
+            )
+
+    def _on_visualizer_player_changed(self, player_name: str) -> None:
+        if self._visualizer is not None and self._mpris is not None:
+            self._visualizer.set_mpris_state(
+                self._mpris.active_player_service,
+                player_name,
+                self._last_is_playing,
+            )
+
     def _apply_config_to_sidebar(self) -> None:
         if self._sidebar is None:
             return
@@ -208,6 +253,7 @@ class Controller(QObject):
             self._config["primary_color"],
             self._config["bg_opacity"],
         )
+        self._apply_visualizer_config()
 
     def _on_output_menu_requested(self, global_pos: QPoint) -> None:
         if self._sidebar is None or self._audio is None:
@@ -285,6 +331,8 @@ class Controller(QObject):
             self._sidebar.media_player.set_overlay_visible(False)
         if self._audio is not None:
             self._audio.on_overlay_hidden()
+        if self._visualizer is not None:
+            self._visualizer.set_overlay_visible(False)
         if self._mpris is not None:
             self._mpris.on_overlay_hidden()
         if self._plugin_manager is not None:
@@ -304,6 +352,8 @@ class Controller(QObject):
             self._anchor.show()  # Mostra a âncora antes da animação (modo fallback)
         self._sidebar.slide_in()
         self._sidebar.media_player.set_overlay_visible(True)
+        if self._visualizer is not None:
+            self._visualizer.set_overlay_visible(True)
 
         if self._plugin_manager is not None:
             self._plugin_manager.on_overlay_shown()

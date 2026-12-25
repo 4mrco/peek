@@ -20,6 +20,7 @@ Wayland/KDE Plasma:
 
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import (
@@ -34,7 +35,7 @@ from PySide6.QtCore import (
     Signal,
     Slot
 )
-from PySide6.QtGui import QAction, QColor, QEnterEvent, QGuiApplication, QIcon
+from PySide6.QtGui import QAction, QColor, QEnterEvent, QGuiApplication, QIcon, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -42,6 +43,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QMenu,
+    QSizePolicy,
     QSlider,
     QStyleFactory,
     QVBoxLayout,
@@ -56,6 +58,63 @@ from ui.components.clickable_icon import ClickableIcon, ClickableLabel
 from ui.components.hover_popup import AnchoredHoverPopup
 from ui.components.media_player import MediaPlayerWidget
 from ui.components.volume_slider import VolumeSlider
+
+
+class _VerticalGradientDivider(QWidget):
+    """Divisor vertical sutil de 1 px com fade gradual no topo e na base."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sectionDivider")
+        self.setFixedWidth(1)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet("background: transparent;")
+        self._base_rgb: tuple[int, int, int] = (205, 214, 244)
+        self._peak_alpha: int = 44
+
+    def set_theme_colors(self, bg_color: str, primary_color: str, bg_opacity: int) -> None:
+        bg = QColor(bg_color)
+        if not bg.isValid():
+            bg = QColor("#1e1e2e")
+        accent = QColor(primary_color)
+        if not accent.isValid():
+            accent = QColor("#cba6f7")
+
+        # Contraste neutro suave conforme luminância do fundo + leve matiz do accent
+        luma = 0.2126 * bg.red() + 0.7152 * bg.green() + 0.0722 * bg.blue()
+        neutral = QColor("#11111b") if luma > 165 else QColor("#cdd6f4")
+        r = round(neutral.red() * 0.80 + accent.red() * 0.20)
+        g = round(neutral.green() * 0.80 + accent.green() * 0.20)
+        b = round(neutral.blue() * 0.80 + accent.blue() * 0.20)
+        self._base_rgb = (r, g, b)
+
+        op_factor = max(0.30, min(1.0, int(bg_opacity) / 100.0))
+        self._peak_alpha = round(28 + 22 * op_factor)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        h = self.height()
+        if h <= 4:
+            return
+        inset = max(4, round(h * 0.12))
+        draw_h = h - 2 * inset
+        if draw_h <= 4:
+            return
+
+        r, g, b = self._base_rgb
+        edge_col = QColor(r, g, b, 0)
+        mid_col = QColor(r, g, b, self._peak_alpha)
+
+        grad = QLinearGradient(0, inset, 0, inset + draw_h)
+        grad.setColorAt(0.0, edge_col)
+        grad.setColorAt(0.24, mid_col)
+        grad.setColorAt(0.76, mid_col)
+        grad.setColorAt(1.0, edge_col)
+
+        painter = QPainter(self)
+        painter.fillRect(0, inset, 1, draw_h, grad)
+        painter.end()
 
 
 class SidebarWindow(QWidget):
@@ -266,6 +325,12 @@ class SidebarWindow(QWidget):
                 self._debug_menu("sidebar windowHandle LEAVE")
                 if self._tracked_menus:
                     self._schedule_menu_away_check()
+                if (
+                    self._active_hover_popup is not None
+                    and isValid(self._active_hover_popup)
+                    and not self._active_hover_popup.is_pointer_inside()
+                ):
+                    self._active_hover_popup.pointer_left.emit()
         else:
             is_widget_target = isinstance(watched, QMenu) and watched in self._tracked_menus
             menu_obj = watched if is_widget_target else self._menu_window_map.get(id(watched))
@@ -454,7 +519,7 @@ class SidebarWindow(QWidget):
         # O layout interno do card principal (contém Mixer na esq. e Player na dir.)
         card_layout = QHBoxLayout(self.main_card)
         card_layout.setContentsMargins(10, 16, 10, 16)  # L/R reduzido de 16→10 (+12px úteis)
-        card_layout.setSpacing(12)
+        card_layout.setSpacing(6)  # 6px + 1px divisor + 6px = 13px balanceados
         card_layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
         # ── Área do Mixer (Esquerda): sliders + controles globais ──
@@ -484,6 +549,12 @@ class SidebarWindow(QWidget):
 
         card_layout.addLayout(mixer_col, 0)
 
+        self._section_divider = _VerticalGradientDivider(self.main_card)
+        self._section_divider.set_theme_colors(
+            self._bg_color, self._primary_color, self._bg_opacity
+        )
+        card_layout.addWidget(self._section_divider, 0)
+
         # ── Coluna Direita: Media Player + Faixa de Peeklets ──
         right_col = QVBoxLayout()
         right_col.setContentsMargins(0, 0, 0, 0)
@@ -505,8 +576,8 @@ class SidebarWindow(QWidget):
         self._plugin_strip.setStyleSheet("background: transparent;")
         self._plugin_strip.setFixedWidth(MediaPlayerWidget.MEDIA_WIDTH)
         self._plugin_strip_layout = QHBoxLayout(self._plugin_strip)
-        self._plugin_strip_layout.setContentsMargins(10, 0, 10, 0)
-        self._plugin_strip_layout.setSpacing(8)
+        self._plugin_strip_layout.setContentsMargins(7, 0, 7, 0)
+        self._plugin_strip_layout.setSpacing(2)
         self._plugin_strip.setVisible(False)
         right_col.addWidget(self._plugin_strip, 0, Qt.AlignmentFlag.AlignBottom)
 
@@ -537,19 +608,13 @@ class SidebarWindow(QWidget):
         """Linha de controles globais (Mic + Speaker) ancorada ao fundo esquerdo."""
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
+        row.setSpacing(2)
 
         # ── Microfone ──
-        self._mic_icon = ClickableIcon()
-        self._mic_icon.setFixedSize(18, 18)
-        mic_px = QIcon.fromTheme("microphone-sensitivity-high").pixmap(
-            15, 15, QIcon.Mode.Normal, QIcon.State.On
-        )
-        if mic_px.isNull():
-            mic_px = QIcon.fromTheme("audio-input-microphone").pixmap(
-                15, 15, QIcon.Mode.Normal, QIcon.State.On
-            )
-        self._mic_icon.setPixmap(mic_px)
+        self._mic_icon = ClickableIcon(hover_bg=True)
+        self._mic_icon.setFixedSize(24, 24)
+        self._mic_icon.set_hover_bg(True)
+        self._mic_icon.setPixmap(self._load_global_icon("mic.svg", "microphone-sensitivity-high", "audio-input-microphone"))
         self._mic_icon.setToolTip("")  # O KDE as vezes injeta o nome do ícone, forçamos vazio
         self._mic_icon.leftClicked.connect(self._on_mic_left_click)
         self._mic_icon.rightClicked.connect(
@@ -562,15 +627,10 @@ class SidebarWindow(QWidget):
         )
 
         # ── Saída de Áudio (Speaker) ──
-        self._speaker_icon = ClickableIcon()
-        self._speaker_icon.setFixedSize(18, 18)
-        # Usa Mode.Normal + State.On para garantir a cor ativa (branca),
-        # evitando a renderização cinza do modo Disabled/Off em alguns temas.
-        spk_icon = QIcon.fromTheme("audio-volume-high")
-        if spk_icon.isNull():
-            spk_icon = QIcon.fromTheme("audio-card")
-        spk_px = spk_icon.pixmap(18, 18, QIcon.Mode.Normal, QIcon.State.On)
-        self._speaker_icon.setPixmap(spk_px)
+        self._speaker_icon = ClickableIcon(hover_bg=True)
+        self._speaker_icon.setFixedSize(24, 24)
+        self._speaker_icon.set_hover_bg(True)
+        self._speaker_icon.setPixmap(self._load_global_icon("speaker.svg", "audio-volume-high", "audio-card"))
         self._speaker_icon.setToolTip("")  # Extermínio de tooltip
         self._speaker_icon.leftClicked.connect(self.output_cycle_requested.emit)
         self._speaker_icon.rightClicked.connect(
@@ -586,6 +646,19 @@ class SidebarWindow(QWidget):
         row.addWidget(self._speaker_icon, 0, Qt.AlignmentFlag.AlignBottom)
         row.addStretch()
         return row
+
+    def _load_global_icon(self, svg_name: str, theme_name: str, fallback_theme: str):
+        """Carrega ícone SVG dual-tone (padrão Glimpses) com fallback para tema do sistema."""
+        from ui.components.clickable_icon import render_svg_pixmap
+
+        svg_path = Path(__file__).resolve().parent.parent / "assets" / "icons" / "glimpses" / svg_name
+        pm = render_svg_pixmap(svg_path, size=18)
+        if not pm.isNull():
+            return pm
+        px = QIcon.fromTheme(theme_name).pixmap(18, 18, QIcon.Mode.Normal, QIcon.State.On)
+        if px.isNull():
+            px = QIcon.fromTheme(fallback_theme).pixmap(18, 18, QIcon.Mode.Normal, QIcon.State.On)
+        return px
 
     def _on_mic_left_click(self) -> None:
         """Otimismo visual para o microfone global e emissão do sinal real."""
@@ -650,6 +723,10 @@ class SidebarWindow(QWidget):
         self._bg_opacity = max(30, min(100, int(bg_opacity)))
 
         self._apply_card_style()
+        if hasattr(self, "_section_divider"):
+            self._section_divider.set_theme_colors(
+                self._bg_color, self._primary_color, self._bg_opacity
+            )
         if hasattr(self, "media_player"):
             self.media_player.apply_accent_color(self._primary_color)
         if hasattr(self, "volume_slider"):
@@ -965,8 +1042,9 @@ class SidebarWindow(QWidget):
         if overflow_entries:
             from pathlib import Path
 
-            btn = ClickableIcon(self._plugin_strip)
-            btn.setFixedSize(18, 18)
+            btn = ClickableIcon(self._plugin_strip, hover_bg=True)
+            btn.setFixedSize(24, 24)
+            btn.set_hover_bg(True)
             btn.setToolTip("Mais Glimpses")
             ov_svg = Path(__file__).resolve().parent.parent / "assets" / "icons" / "glimpses" / "overflow.svg"
             ov_icon = QIcon(str(ov_svg)) if ov_svg.is_file() else QIcon.fromTheme("view-more-symbolic")
@@ -1337,18 +1415,17 @@ class SidebarWindow(QWidget):
         Ativo   → ícone normal + opacidade 1.0
         """
         if muted:
+            svg_name  = "mic_muted.svg"
             icon_name = "microphone-sensitivity-muted"
             fallback  = "audio-input-microphone-muted"
             opacity   = 0.4
         else:
+            svg_name  = "mic.svg"
             icon_name = "microphone-sensitivity-high"
             fallback  = "audio-input-microphone"
             opacity   = 1.0
 
-        from PySide6.QtGui import QIcon
-        px = QIcon.fromTheme(icon_name).pixmap(15, 15, QIcon.Mode.Normal, QIcon.State.On)
-        if px.isNull():
-            px = QIcon.fromTheme(fallback).pixmap(15, 15, QIcon.Mode.Normal, QIcon.State.On)
+        px = self._load_global_icon(svg_name, icon_name, fallback)
         if not px.isNull():
             self._mic_icon.setPixmap(px)
 

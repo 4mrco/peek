@@ -323,6 +323,7 @@ class ControlCenter(QWidget):
         self._current_bg: str = self._config["bg_color"]
         self._current_opacity: int = int(self._config["bg_opacity"])
         self._current_edge: str = self._config["trigger_edge"]
+        self._visualizer_enabled: bool = bool(self._config.get("visualizer_enabled", False))
         self._enabled_plugins: list[str] = list(self._config["enabled_plugins"])
         self._service_active: bool = self._query_service_active()
         
@@ -731,7 +732,30 @@ class ControlCenter(QWidget):
         opacity_row.addWidget(self._opacity_value_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         layout.addLayout(opacity_row)
-        
+
+        # ── Toggle Visualizador de Áudio (por player, opcional) ──
+        vis_row = QHBoxLayout()
+        vis_row.setSpacing(16)
+        vis_desc_col = QVBoxLayout()
+
+        vis_name = QLabel("Visualizador de áudio")
+        vis_name.setObjectName("settingName")
+        vis_desc_col.addWidget(vis_name)
+
+        vis_desc = QLabel("Espectro reativo do player ativo (PipeWire, sem fallback global)")
+        vis_desc.setObjectName("settingDesc")
+        vis_desc.setWordWrap(True)
+        vis_desc_col.addWidget(vis_desc)
+
+        vis_row.addLayout(vis_desc_col, 1)
+
+        self._visualizer_toggle = SlideSwitch()
+        self._visualizer_toggle.setChecked(self._visualizer_enabled, animate=False)
+        self._visualizer_toggle.toggled.connect(self._on_visualizer_toggled)
+        vis_row.addWidget(self._visualizer_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        layout.addLayout(vis_row)
+
         # Separador visual sutil
         sep = QFrame()
         sep.setFixedHeight(1)
@@ -1014,6 +1038,12 @@ class ControlCenter(QWidget):
             self._current_primary,
             value,
         )
+
+    @Slot(bool)
+    def _on_visualizer_toggled(self, enabled: bool) -> None:
+        self._visualizer_enabled = bool(enabled)
+        self._config = save_config({"visualizer_enabled": self._visualizer_enabled})
+        self._call_daemon("ReloadConfig")
 
     @Slot()
     def _on_opacity_committed(self) -> None:

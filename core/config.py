@@ -24,6 +24,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "bg_color": "#1e1e2e",
     "bg_opacity": 92,
     "trigger_edge": "TopRight",
+    "visualizer_enabled": False,
     "enabled_plugins": [],
     "plugin_settings": {},
 }
@@ -86,11 +87,14 @@ def sanitize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
             if isinstance(key, str) and PLUGIN_ID_RE.match(key) and isinstance(val, dict):
                 plugin_settings[key] = dict(val)
 
+    visualizer_enabled = bool(data.get("visualizer_enabled", DEFAULT_CONFIG["visualizer_enabled"]))
+
     return {
         "primary_color": primary_color,
         "bg_color": bg_color,
         "bg_opacity": bg_opacity,
         "trigger_edge": trigger_edge,
+        "visualizer_enabled": visualizer_enabled,
         "enabled_plugins": enabled_plugins,
         "plugin_settings": plugin_settings,
     }

@@ -21,10 +21,13 @@ from core.plugins.builtins.network_vpn import (
 )
 from core.plugins.builtins.sleep_inhibitor import parse_login1_inhibitors
 from core.plugins.builtins.system_monitor import (
+    SystemSnapshot,
+    format_hover_summary,
     format_uptime,
     parse_proc_diskstats,
     parse_proc_meminfo,
     parse_proc_stat_cpu,
+    parse_proc_swapinfo,
 )
 from core.plugins.declarative import clamp_timeout_ms, truncate_stdout
 from core.plugins.registry import BUILTIN_DESCRIPTORS, discover_all
@@ -83,6 +86,8 @@ class TestConfigSanitization(unittest.TestCase):
         self.assertEqual(len(cfg["enabled_plugins"]), 32)
         self.assertEqual(cfg["plugin_settings"], {"system_monitor": {"compact": True}})
         self.assertEqual(DEFAULT_CONFIG["enabled_plugins"], [])
+        self.assertFalse(DEFAULT_CONFIG["visualizer_enabled"])
+        self.assertTrue(sanitize_config({"visualizer_enabled": True})["visualizer_enabled"])
 
 
 class TestPluginRegistryAndDeclarative(unittest.TestCase):
@@ -655,6 +660,37 @@ class TestBuiltinParsers(unittest.TestCase):
         )
         self.assertEqual(format_uptime(3665), "1h 1m")
 
+    def test_system_monitor_swap_and_no_swap(self) -> None:
+        swap = parse_proc_swapinfo("SwapTotal:      16777216 kB\nSwapFree:       12582912 kB\n")
+        self.assertIsNotNone(swap)
+        self.assertAlmostEqual(swap[0], 4.0, places=2)
+        self.assertAlmostEqual(swap[1], 16.0, places=2)
+
+        self.assertIsNone(parse_proc_swapinfo("SwapTotal:             0 kB\nSwapFree:              0 kB\n"))
+        self.assertIsNone(parse_proc_swapinfo("MemTotal:       16777216 kB\n"))
+
+        snap_with_swap = SystemSnapshot(
+            cpu_pct=12.0, cpu_temp_c=50.0, gpu_pct=5.0, gpu_temp_c=40.0,
+            ram_used_gib=4.0, ram_total_gib=16.0,
+            swap_used_gib=1.2, swap_total_gib=15.0,
+            disk_read_mb_s=0.0, disk_write_mb_s=0.0,
+            bat_pct=None, bat_status=None, bat_watts=None, bat_eta_min=None,
+            fan_rpm=None, uptime_s=120, top_procs=[],
+        )
+        summary_swap = format_hover_summary(snap_with_swap)
+        self.assertIn("RAM: 4.0/16.0 GiB", summary_swap)
+        self.assertIn("Swap: 1.2/15.0 GiB", summary_swap)
+
+        snap_no_swap = SystemSnapshot(
+            cpu_pct=12.0, cpu_temp_c=50.0, gpu_pct=5.0, gpu_temp_c=40.0,
+            ram_used_gib=4.0, ram_total_gib=16.0,
+            swap_used_gib=None, swap_total_gib=None,
+            disk_read_mb_s=0.0, disk_write_mb_s=0.0,
+            bat_pct=None, bat_status=None, bat_watts=None, bat_eta_min=None,
+            fan_rpm=None, uptime_s=120, top_procs=[],
+        )
+        self.assertNotIn("Swap:", format_hover_summary(snap_no_swap))
+
     def test_display_control_parser(self) -> None:
         raw = json.dumps(
             {
@@ -706,6 +742,211 @@ class TestBuiltinParsers(unittest.TestCase):
         wifi = parse_nmcli_wifi_list(" :Cafe:40:WPA2\n*:Casa:88:WPA2\n")
         self.assertEqual(wifi[0][1], "Casa")
         self.assertTrue(wifi[0][0])
+
+    def test_hover_popup_closes_on_sidebar_window_leave(self) -> None:
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QApplication, QLabel
+        from ui.sidebar_window import SidebarWindow
+
+        sb = SidebarWindow()
+        sb.show()
+        QApplication.processEvents()
+        popup = sb.show_hover_popup(QLabel("50%"), sb.rect())
+        self.assertIsNotNone(popup)
+        left_events = []
+        popup.pointer_left.connect(lambda: left_events.append(1))
+
+        # Pointer inside popup: sidebar leave must NOT force-emit pointer_left
+        popup._pointer_inside = True
+        sb.eventFilter(sb.windowHandle(), QEvent(QEvent.Type.Leave))
+        self.assertEqual(len(left_events), 0)
+
+        # Pointer outside popup: sidebar leave MUST emit pointer_left so hover close timer starts
+        popup._pointer_inside = False
+        sb.eventFilter(sb.windowHandle(), QEvent(QEvent.Type.Leave))
+        self.assertEqual(len(left_events), 1)
+
+        sb.close_hover_popup()
+        sb.close()
+
+    def test_static_wayland_and_audio_safety(self) -> None:
+        script = Path(__file__).resolve().parent.parent / "docs" / "verify_arch.py"
+        if not script.is_file():
+            self.skipTest("local docs/verify_arch.py not present")
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+
+class TestDividerAndAudioVisualizer(unittest.TestCase):
+    def test_vertical_divider_independent_and_theme_gradient(self) -> None:
+        sb = SidebarWindow(use_layer_shell=False)
+        sb.resize(sb.sizeHint())
+        sb.show()
+        _APP.processEvents()
+
+        div = sb._section_divider
+        self.assertTrue(div.isVisible())
+        self.assertEqual(div.width(), 1)
+        self.assertGreater(div.height(), 20)
+
+        sb.apply_appearance("#1e1e2e", "#89b4fa", 90)
+        dark_rgb = div._base_rgb
+        sb.apply_appearance("#eff1f5", "#89b4fa", 90)
+        light_rgb = div._base_rgb
+        self.assertNotEqual(dark_rgb, light_rgb)
+
+        from PySide6.QtGui import QImage
+        from ui.sidebar_window import _VerticalGradientDivider
+        sb.apply_appearance("#1e1e2e", "#cba6f7", 92)
+        sb.set_trigger_edge("TopLeft")
+        self.assertTrue(div.isVisible())
+
+        # Renderiza uma instância isolada transparente para validar o gradiente vertical real
+        standalone = _VerticalGradientDivider()
+        standalone.set_theme_colors("#1e1e2e", "#cba6f7", 92)
+        standalone.resize(1, div.height())
+        img = QImage(standalone.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(0)
+        standalone.render(img)
+        self.assertEqual(img.pixelColor(0, 0).alpha(), 0)
+        self.assertEqual(img.pixelColor(0, img.height() - 1).alpha(), 0)
+        self.assertGreater(img.pixelColor(0, img.height() // 2).alpha(), 0)
+        standalone.deleteLater()
+
+        sb.close()
+        sb.deleteLater()
+
+    def test_visualizer_matching_no_silent_fallback(self) -> None:
+        from services.audio_visualizer import (
+            apply_envelope,
+            compute_spectrum_bands,
+            match_pipewire_stream,
+            parse_pw_dump_streams,
+        )
+        import numpy as np
+
+        raw = json.dumps(
+            [
+                {
+                    "id": 96,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {
+                        "props": {
+                            "media.class": "Stream/Output/Audio",
+                            "node.name": "Antigravity",
+                            "application.name": "Antigravity",
+                            "application.process.binary": "antigravity-app",
+                            "application.process.id": "12220",
+                            "object.serial": 267,
+                        }
+                    },
+                },
+                {
+                    "id": 200,
+                    "type": "PipeWire:Interface:Port",
+                    "info": {"props": {"node.id": 96, "port.direction": "out", "port.name": "output_FL"}},
+                },
+                {
+                    "id": 201,
+                    "type": "PipeWire:Interface:Port",
+                    "info": {"props": {"node.id": 96, "port.direction": "out", "port.name": "output_FR"}},
+                },
+                {
+                    "id": 57,
+                    "type": "PipeWire:Interface:Node",
+                    "info": {
+                        "props": {
+                            "media.class": "Audio/Sink",
+                            "node.name": "alsa_output.usb",
+                        }
+                    },
+                },
+            ]
+        )
+        streams = parse_pw_dump_streams(raw)
+        self.assertEqual(len(streams), 1)
+        self.assertEqual(streams[0]["output_ports"], ["Antigravity:output_FL", "Antigravity:output_FR"])
+
+        # Match via nome/binário mesmo quando PID filho difere do PID MPRIS
+        matched = match_pipewire_stream(
+            "org.mpris.MediaPlayer2.chromium.instance11589",
+            "Antigravity",
+            11589,
+            streams,
+        )
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["id"], 96)
+
+        # Sem match: retorna None (NUNCA faz fallback para sink ou stream errado)
+        unmatched = match_pipewire_stream(
+            "org.mpris.MediaPlayer2.spotify",
+            "Spotify",
+            99999,
+            streams,
+        )
+        self.assertIsNone(unmatched)
+
+        # FFT + AGC (inclusive em volume baixo como ~0.005) + silêncio
+        t = np.linspace(0, 2048 / 48000, 2048, endpoint=False, dtype=np.float32)
+        quiet_sine = (0.005 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+        bands = compute_spectrum_bands(quiet_sine, 48000, 20)
+        self.assertEqual(len(bands), 20)
+        self.assertGreater(max(bands), 0.7)
+        silence_bands = compute_spectrum_bands(np.zeros(2048, dtype=np.float32), 48000, 20)
+        self.assertEqual(max(silence_bands), 0.0)
+        env = apply_envelope([0.0] * 20, bands)
+        self.assertTrue(all(0.0 <= v <= 1.0 for v in env))
+
+    def test_visualizer_lifecycle_and_media_player_layout_neutrality(self) -> None:
+        from unittest.mock import patch
+        from services.audio_visualizer import AudioVisualizer
+
+        vis = AudioVisualizer()
+        self.assertFalse(vis.is_capturing)
+        self.assertFalse(vis._frame_timer.isActive())
+
+        # Desabilitado ou oculto: não deve chamar pw-dump nem ativar timer
+        with patch.object(vis, "_query_pipewire_streams", return_value=[]) as q_mock:
+            vis.set_mpris_state("org.mpris.MediaPlayer2.spotify", "Spotify", True)
+            vis.set_overlay_visible(True)  # ainda desabilitado
+            self.assertEqual(q_mock.call_count, 0)
+            self.assertFalse(vis._frame_timer.isActive())
+
+            vis.set_enabled(True)  # habilitado + visível + tocando -> tenta match, sem fallback
+            self.assertGreaterEqual(q_mock.call_count, 1)
+            self.assertEqual(vis.status, "unavailable")
+            self.assertFalse(vis.is_capturing)
+
+            vis.set_overlay_visible(False)
+            self.assertFalse(vis._frame_timer.isActive())
+            self.assertEqual(vis.status, "inactive")
+        vis.stop()
+
+        mp = MediaPlayerWidget()
+        base_w = mp.sizeHint().width()
+        base_h = mp.sizeHint().height()
+        mp.set_visualizer_enabled(True)
+        mp.set_overlay_visible(True)
+        mp.update_player_name("Spotify")
+        mp.update_visualizer_status("unavailable")
+        self.assertIn("sem fallback global", mp._section_player.toolTip())
+        mp.update_spectrum([0.4] * 20)
+        self.assertEqual(mp.sizeHint().width(), base_w)
+        self.assertEqual(mp.sizeHint().height(), base_h)
+        self.assertFalse(mp._spectrum_bars.isHidden())
+        collapsed_bottom = mp._spectrum_bars.geometry().bottom()
+        mp._seek_slider.set_groove_height(14)
+        expanded_bottom = mp._spectrum_bars.geometry().bottom()
+        self.assertLess(expanded_bottom, collapsed_bottom)
+        mp.set_visualizer_enabled(False)
+        self.assertTrue(mp._spectrum_bars.isHidden())
+        mp.deleteLater()
+
 
 
 if __name__ == "__main__":

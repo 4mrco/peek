@@ -103,6 +103,8 @@ class MediaPlayerWidget(QFrame):
         self._accent_color: str = "#cba6f7"
         self._full_player_name: str = ""
         self._full_artist: str = "—"
+        self._visualizer_enabled: bool = False
+        self._visualizer_status: str = "inactive"
 
         self._local_pos_timer = QTimer(self)
         self._local_pos_timer.setInterval(1000)
@@ -185,6 +187,7 @@ class MediaPlayerWidget(QFrame):
         self._seek_slider.sliderMoved.connect(self._on_slider_moved)
         # sliderReleased: único ponto de dispar o seek real (drag + clique)
         self._seek_slider.sliderReleased.connect(self._on_slider_released)
+        self._seek_slider.groove_height_changed.connect(self._on_seek_groove_changed)
         details_col.addWidget(self._seek_slider)
 
         details_col.addSpacing(8)
@@ -233,6 +236,12 @@ class MediaPlayerWidget(QFrame):
 
         content_row.addLayout(details_col)
         main_layout.addLayout(content_row)
+
+        # Visualizador opcional ancorado acima da seek bar (zero impacto na geometria)
+        self._spectrum_bars = _SpectrumBars(self)
+        self._spectrum_bars.set_accent_color(self._accent_color)
+        self._spectrum_bars.setVisible(False)
+
         self.update_player_name("")
 
     def _connect_buttons(self) -> None:
@@ -321,7 +330,7 @@ class MediaPlayerWidget(QFrame):
             max(20, avail_w - chevron_w),
         )
         self._section_player.setText(f"{elided}{chevron}")
-        self._section_player.setToolTip(self._full_player_name)
+        self._update_player_tooltip()
 
     @Slot(str)
     def update_player_name(self, name: str) -> None:
@@ -350,6 +359,7 @@ class MediaPlayerWidget(QFrame):
             return
         self._overlay_visible = visible
         if visible:
+            self._reposition_spectrum_bars()
             if self._is_playing and self._pos_anchor_mono is not None:
                 elapsed = max(0, int(time.monotonic() - self._pos_anchor_mono))
                 self._set_current_pos_internal(self._pos_anchor_s + elapsed)
@@ -359,6 +369,60 @@ class MediaPlayerWidget(QFrame):
             self._local_pos_timer.stop()
             self._pos_anchor_s = self._current_pos_s
             self._pos_anchor_mono = time.monotonic() if self._is_playing else None
+            self._spectrum_bars.clear()
+
+    def _reposition_spectrum_bars(self) -> None:
+        if not hasattr(self, "_spectrum_bars"):
+            return
+        pos = self._seek_slider.mapTo(self, QPoint(0, 0))
+        groove_h = self._seek_slider.get_groove_height()
+        groove_top = pos.y() + (self._seek_slider.height() - groove_h) // 2
+        bottom_y = groove_top + 1  # Encostado na borda superior da seek bar (sem gap de 1px)
+        bar_h = 14
+        top_y = max(0, bottom_y - bar_h)
+        self._spectrum_bars.setGeometry(
+            pos.x(), top_y, self._seek_slider.width(), max(1, bottom_y - top_y)
+        )
+
+    @Slot(int)
+    def _on_seek_groove_changed(self, _height: int) -> None:
+        self._reposition_spectrum_bars()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._reposition_spectrum_bars()
+
+    def set_visualizer_enabled(self, enabled: bool) -> None:
+        self._visualizer_enabled = bool(enabled)
+        if not self._visualizer_enabled:
+            self._visualizer_status = "inactive"
+            self._spectrum_bars.clear()
+            self._spectrum_bars.setVisible(False)
+            self._update_player_tooltip()
+
+    @Slot(list)
+    def update_spectrum(self, levels: list) -> None:
+        if not self._visualizer_enabled or not self._overlay_visible:
+            self._spectrum_bars.clear()
+            self._spectrum_bars.setVisible(False)
+            return
+        self._reposition_spectrum_bars()
+        self._spectrum_bars.set_levels(levels)
+
+    @Slot(str)
+    def update_visualizer_status(self, status: str) -> None:
+        self._visualizer_status = status
+        if status != "active":
+            self._spectrum_bars.clear()
+        self._update_player_tooltip()
+
+    def _update_player_tooltip(self) -> None:
+        base = self._full_player_name
+        if self._visualizer_enabled and self._visualizer_status == "unavailable":
+            note = "Visualizador: stream do player indisponível (sem fallback global)"
+            self._section_player.setToolTip(f"{base}\n{note}" if base else note)
+        else:
+            self._section_player.setToolTip(base)
 
     @Slot(QPixmap)
     def update_art(self, pixmap: QPixmap) -> None:
@@ -471,6 +535,7 @@ class MediaPlayerWidget(QFrame):
         self._accent_color = primary_color
         self.setStyleSheet(self._stylesheet(primary_color))
         self._seek_slider.set_accent_color(primary_color)
+        self._spectrum_bars.set_accent_color(primary_color)
 
     # ── Estilo ───────────────────────────────────────────────────────
 
@@ -545,8 +610,68 @@ class MediaPlayerWidget(QFrame):
             }}
         """
 
+class _SpectrumBars(QWidget):
+    """Barras sutis de espectro acima da seek bar (overlay transparente sem foco)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._levels: list[float] = []
+        self._accent: QColor = QColor("#cba6f7")
+
+    def set_accent_color(self, color: str) -> None:
+        c = QColor(color)
+        if c.isValid():
+            self._accent = c
+            if self.isVisible():
+                self.update()
+
+    def set_levels(self, levels: list[float]) -> None:
+        self._levels = list(levels) if levels else []
+        active = any(v > 0.005 for v in self._levels)
+        self.setVisible(active)
+        if active:
+            self.update()
+
+    def clear(self) -> None:
+        self._levels = []
+        self.setVisible(False)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802
+        n = len(self._levels)
+        if n == 0:
+            return
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        gap = 2.0
+        bar_w = max(2.0, (w - gap * (n - 1)) / n)
+        total_w = n * bar_w + (n - 1) * gap
+        start_x = (w - total_w) * 0.5
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        for i, raw in enumerate(self._levels):
+            lvl = max(0.0, min(1.0, float(raw)))
+            if lvl <= 0.005:
+                continue
+            bh = max(2.0, lvl * h)
+            alpha = int(75 + 130 * lvl)
+            painter.setBrush(QColor(self._accent.red(), self._accent.green(), self._accent.blue(), alpha))
+            x = start_x + i * (bar_w + gap)
+            y = h - bh
+            # +1.5px abaixo do limite do widget mantém topo arredondado e base reta rente à seek bar
+            painter.drawRoundedRect(x, y, bar_w, bh + 1.5, 1.2, 1.2)
+        painter.end()
+
+
 class _SeekSlider(QSlider):
     """Barra de progresso horizontal que engrossa no hover."""
+
+    groove_height_changed = Signal(int)
 
     def __init__(self, parent=None) -> None:
         super().__init__(Qt.Orientation.Horizontal, parent)
@@ -579,6 +704,7 @@ class _SeekSlider(QSlider):
     def set_groove_height(self, h: int) -> None:
         self._groove_height = h
         self._apply_style()
+        self.groove_height_changed.emit(h)
 
     grooveHeight = Property(int, get_groove_height, set_groove_height)
 
