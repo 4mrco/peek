@@ -78,6 +78,7 @@ class MediaPlayerWidget(QFrame):
     Slots públicos (chamados pelo Controller com dados do serviço):
         update_track(title, artist)
         update_playback_state(is_playing)
+        update_navigation_caps(can_go_prev, can_go_next)
         update_art(pixmap)
         clear_art()
     """
@@ -464,6 +465,20 @@ class MediaPlayerWidget(QFrame):
         """Limpa a capa do álbum, voltando ao placeholder."""
         self._set_placeholder_art()
 
+    @Slot(bool, bool)
+    def update_navigation_caps(self, can_go_prev: bool, can_go_next: bool) -> None:
+        """Desabilita e esmaece ⏮/⏭ quando o player MPRIS não suporta pular faixa."""
+        prev_ok = bool(can_go_prev)
+        next_ok = bool(can_go_next)
+        self._btn_prev.setEnabled(prev_ok)
+        self._btn_prev.setToolTip(
+            "" if prev_ok else "Player atual não permite voltar a faixa"
+        )
+        self._btn_next.setEnabled(next_ok)
+        self._btn_next.setToolTip(
+            "" if next_ok else "Player atual não permite avançar a faixa"
+        )
+
     @Slot(int)
     def _on_slider_moved(self, val: int) -> None:
         """Durante o drag: atualiza apenas o display de tempo — sem enviar D-Bus."""
@@ -591,6 +606,11 @@ class MediaPlayerWidget(QFrame):
 
             QPushButton:pressed {{
                 background-color: #585b70;
+            }}
+
+            #btnPrev:disabled, #btnNext:disabled {{
+                background-color: rgba(49, 50, 68, 0.45);
+                color: rgba(205, 214, 244, 0.28);
             }}
 
             #btnPlay {{

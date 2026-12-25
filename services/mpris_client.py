@@ -55,6 +55,7 @@ class MprisClient(QObject):
     player_name_changed = Signal(str)
     position_changed = Signal("qlonglong")
     duration_changed = Signal("qlonglong")
+    navigation_caps_changed = Signal(bool, bool)
     sync_completed = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -74,6 +75,8 @@ class MprisClient(QObject):
         self._last_is_playing: bool = False
         self._last_track_id: str = ""  # ObjectPath MPRIS da faixa atual
         self._last_player_name: str = ""
+        self._last_can_go_prev: bool = True
+        self._last_can_go_next: bool = True
         self._preferred_service: str = ""
 
         # Timer de fallback para redescoberta (ativo apenas enquanto o overlay estiver visível)
@@ -101,6 +104,32 @@ class MprisClient(QObject):
         except Exception:
             pass
         return None
+
+    def _read_navigation_caps(self) -> tuple[bool, bool]:
+        """Lê CanGoPrevious e CanGoNext em uma única chamada busctl."""
+        if not self._player_service:
+            return (False, False)
+        try:
+            res = subprocess.run(
+                [
+                    "busctl", "--user", "get-property",
+                    self._player_service,
+                    MPRIS_PATH,
+                    MPRIS_PLAYER_IFACE,
+                    "CanGoPrevious",
+                    "CanGoNext",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=1,
+            )
+            if res.returncode == 0:
+                lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+                if len(lines) == 2 and lines[0].startswith("b ") and lines[1].startswith("b "):
+                    return (lines[0] == "b true", lines[1] == "b true")
+        except Exception:
+            pass
+        return (True, True)
 
     def _discover_player(self) -> None:
         """Encontra um player MPRIS ativo no D-Bus de sessão.
@@ -261,6 +290,10 @@ class MprisClient(QObject):
             self.playback_state_changed.emit(False)
 
         self._last_track_id = ""
+        if self._last_can_go_prev or self._last_can_go_next:
+            self._last_can_go_prev = False
+            self._last_can_go_next = False
+            self.navigation_caps_changed.emit(False, False)
 
         # Inicia redescoberta periódica apenas se o overlay estiver visível
         if self._overlay_visible and not self._rediscover_timer.isActive():
@@ -359,6 +392,17 @@ class MprisClient(QObject):
             
             # Quando dá Play/Pause, força sync de position para a UI não extrapolar errado
             self._poll_position()
+
+        # ── Capacidades de navegação (CanGoPrevious / CanGoNext) ─────
+        can_prev, can_next = self._read_navigation_caps()
+        if (
+            force_emit
+            or can_prev != self._last_can_go_prev
+            or can_next != self._last_can_go_next
+        ):
+            self._last_can_go_prev = can_prev
+            self._last_can_go_next = can_next
+            self.navigation_caps_changed.emit(can_prev, can_next)
 
         # ── Metadata (via busctl --json) ─────────────────────────────
         try:
@@ -597,3 +641,7 @@ class MprisClient(QObject):
     @property
     def active_player_name(self) -> str:
         return self._last_player_name
+
+    @property
+    def active_player_service(self) -> str:
+        return self._player_service

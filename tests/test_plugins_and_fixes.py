@@ -948,6 +948,36 @@ class TestDividerAndAudioVisualizer(unittest.TestCase):
         mp.deleteLater()
 
 
+class TestMprisNavigationCaps(unittest.TestCase):
+    def test_navigation_caps_dim_prev_next(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from services.mpris_client import MprisClient
+
+        mp = MediaPlayerWidget()
+        mp.update_navigation_caps(False, True)
+        self.assertFalse(mp._btn_prev.isEnabled())
+        self.assertTrue(mp._btn_next.isEnabled())
+        self.assertIn("voltar", mp._btn_prev.toolTip())
+        self.assertEqual(mp._btn_next.toolTip(), "")
+
+        mp.update_navigation_caps(True, False)
+        self.assertTrue(mp._btn_prev.isEnabled())
+        self.assertFalse(mp._btn_next.isEnabled())
+        self.assertEqual(mp._btn_prev.toolTip(), "")
+        self.assertIn("avançar", mp._btn_next.toolTip())
+        mp.deleteLater()
+
+        mock_res = MagicMock(returncode=0, stdout="b false\nb true\n")
+        with patch.object(MprisClient, "_discover_player"):
+            client = MprisClient()
+        client._player_service = "org.mpris.MediaPlayer2.brave.instance1"
+        with patch("services.mpris_client.subprocess.run", return_value=mock_res):
+            self.assertEqual(client._read_navigation_caps(), (False, True))
+        mock_err = MagicMock(returncode=1, stdout="")
+        with patch("services.mpris_client.subprocess.run", return_value=mock_err):
+            self.assertEqual(client._read_navigation_caps(), (True, True))
+        client.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

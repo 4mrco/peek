@@ -153,6 +153,7 @@ class Controller(QObject):
         media = self._sidebar.media_player
         self._mpris.track_changed.connect(media.update_track)
         self._mpris.playback_state_changed.connect(media.update_playback_state)
+        self._mpris.navigation_caps_changed.connect(media.update_navigation_caps)
         self._mpris.player_name_changed.connect(media.update_player_name)
         self._mpris.position_changed.connect(media.update_position)
         self._mpris.duration_changed.connect(media.update_duration)
