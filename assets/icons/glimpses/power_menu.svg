@@ -1,9 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
-  <!-- Subtle open power arc -->
-  <path d="M7.3 6.2 A7.6 7.6 0 1 0 16.7 6.2"
-        fill="none" stroke="#cdd6f4" stroke-opacity="0.45" stroke-width="2.1"
-        stroke-linecap="round"/>
-  <!-- Bright vertical power pill -->
-  <line x1="12" y1="3.2" x2="12" y2="11.4"
-        stroke="#eef2ff" stroke-width="2.3" stroke-linecap="round"/>
+  <g transform="translate(0, 0.7)">
+    <!-- Subtle open power arc -->
+    <path d="M7.3 6.2 A7.6 7.6 0 1 0 16.7 6.2"
+          fill="none" stroke="#cdd6f4" stroke-opacity="0.45" stroke-width="2.1"
+          stroke-linecap="round"/>
+    <!-- Bright vertical power pill -->
+    <line x1="12" y1="3.2" x2="12" y2="11.4"
+          stroke="#eef2ff" stroke-width="2.3" stroke-linecap="round"/>
+  </g>
 </svg>

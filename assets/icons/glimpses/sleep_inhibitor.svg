@@ -1,15 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
-  <!-- Subtle steam pills (PEEK pill DNA) -->
-  <g stroke="#cdd6f4" stroke-opacity="0.42" stroke-width="1.8" stroke-linecap="round">
-    <line x1="8.5" y1="3.5" x2="8.5" y2="6.2"/>
-    <line x1="12.5" y1="2.8" x2="12.5" y2="6.2"/>
+  <g transform="translate(-0.7, 0.3)">
+    <!-- Subtle steam pills (PEEK pill DNA) -->
+    <g stroke="#cdd6f4" stroke-opacity="0.42" stroke-width="1.8" stroke-linecap="round">
+      <line x1="8.5" y1="3.5" x2="8.5" y2="6.2"/>
+      <line x1="12.5" y1="2.8" x2="12.5" y2="6.2"/>
+    </g>
+    <!-- Cup handle -->
+    <path d="M16.5 10.2 H18.5 C19.9 10.2 21 11.3 21 12.7 C21 14.1 19.9 15.2 18.5 15.2 H16.5"
+          fill="none" stroke="#cdd6f4" stroke-opacity="0.72" stroke-width="1.9"
+          stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Minimalist rounded cup body -->
+    <path d="M4.5 9.2 H16.5 V15.2 C16.5 17.8 14.4 19.8 11.8 19.8 H9.2 C6.6 19.8 4.5 17.8 4.5 15.2 Z"
+          fill="none" stroke="#eef2ff" stroke-width="2"
+          stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-  <!-- Cup handle -->
-  <path d="M16.5 10.2 H18.5 C19.9 10.2 21 11.3 21 12.7 C21 14.1 19.9 15.2 18.5 15.2 H16.5"
-        fill="none" stroke="#cdd6f4" stroke-opacity="0.72" stroke-width="1.9"
-        stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Minimalist rounded cup body -->
-  <path d="M4.5 9.2 H16.5 V15.2 C16.5 17.8 14.4 19.8 11.8 19.8 H9.2 C6.6 19.8 4.5 17.8 4.5 15.2 Z"
-        fill="none" stroke="#eef2ff" stroke-width="2"
-        stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

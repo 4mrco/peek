@@ -13,6 +13,35 @@ from PySide6.QtGui import QColor, QEnterEvent, QIcon, QMouseEvent, QPainter, QPi
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLabel, QWidget
 
 
+def render_svg_pixmap(
+    svg_path: Path, size: int = 18, accent_color: str | None = None
+) -> QPixmap:
+    """Renderiza um SVG local em HiDPI (2×) no tamanho lógico especificado."""
+    if not svg_path.is_file():
+        return QPixmap()
+    try:
+        from PySide6.QtSvg import QSvgRenderer
+
+        svg_text = svg_path.read_text(encoding="utf-8")
+        if accent_color:
+            accent = QColor(accent_color)
+            accent_hex = accent.name() if accent.isValid() else "#cba6f7"
+            svg_text = svg_text.replace("#eef2ff", accent_hex)
+        renderer = QSvgRenderer(QByteArray(svg_text.encode("utf-8")))
+        if not renderer.isValid():
+            return QPixmap()
+        pm = QPixmap(size * 2, size * 2)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        renderer.render(painter)
+        painter.end()
+        pm.setDevicePixelRatio(2.0)
+        return pm
+    except (ImportError, OSError):
+        return QPixmap()
+
+
 class ClickableIcon(QLabel):
     """QLabel que emite sinais ao ser clicado com o botão esquerdo ou direito.
 
@@ -26,10 +55,28 @@ class ClickableIcon(QLabel):
     leftClicked  = Signal()
     rightClicked = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, hover_bg: bool = False) -> None:
         super().__init__(parent)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hover_bg: bool = hover_bg
+        self._hovered: bool = False
+        if self._hover_bg:
+            self._apply_hover_bg()
+
+    def set_hover_bg(self, enabled: bool) -> None:
+        """Ativa halo circular sutil no hover (mesmo padrão dos Glimpses)."""
+        self._hover_bg = bool(enabled)
+        self._apply_hover_bg()
+
+    def _apply_hover_bg(self) -> None:
+        radius = max(1, min(self.width(), self.height()) // 2)
+        if self._hovered:
+            self.setStyleSheet(
+                f"QLabel {{ background-color: rgba(255, 255, 255, 0.08); border-radius: {radius}px; }}"
+            )
+        else:
+            self.setStyleSheet(f"QLabel {{ background: transparent; border-radius: {radius}px; }}")
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -39,11 +86,15 @@ class ClickableIcon(QLabel):
         super().mousePressEvent(event)
 
     def enterEvent(self, event: QEnterEvent) -> None:  # noqa: N802
-        self.setStyleSheet("QLabel { opacity: 0.7; }")
+        self._hovered = True
+        if self._hover_bg:
+            self._apply_hover_bg()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
-        self.setStyleSheet("")
+        self._hovered = False
+        if self._hover_bg:
+            self._apply_hover_bg()
         super().leaveEvent(event)
 
 
@@ -56,7 +107,7 @@ class PluginIcon(ClickableIcon):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(18, 18)
+        self.setFixedSize(24, 24)
         self.setMouseTracking(True)
         self._active: bool = False
         self._dimmed: bool = False
@@ -149,10 +200,10 @@ class PluginIcon(ClickableIcon):
     def _apply_visual_state(self) -> None:
         if self._hovered:
             self.setStyleSheet(
-                "QLabel { background-color: rgba(255, 255, 255, 0.08); border-radius: 9px; }"
+                "QLabel { background-color: rgba(255, 255, 255, 0.08); border-radius: 12px; }"
             )
         else:
-            self.setStyleSheet("QLabel { background: transparent; border-radius: 9px; }")
+            self.setStyleSheet("QLabel { background: transparent; border-radius: 12px; }")
 
     def enterEvent(self, event: QEnterEvent) -> None:  # noqa: N802
         self._hovered = True
@@ -213,7 +264,7 @@ class PluginIcon(ClickableIcon):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(18, 18)
+        self.setFixedSize(24, 24)
         self.setMouseTracking(True)
         self._active: bool = False
         self._dimmed: bool = False
@@ -306,10 +357,10 @@ class PluginIcon(ClickableIcon):
     def _apply_visual_state(self) -> None:
         if self._hovered:
             self.setStyleSheet(
-                "QLabel { background-color: rgba(255, 255, 255, 0.08); border-radius: 9px; }"
+                "QLabel { background-color: rgba(255, 255, 255, 0.08); border-radius: 12px; }"
             )
         else:
-            self.setStyleSheet("QLabel { background: transparent; border-radius: 9px; }")
+            self.setStyleSheet("QLabel { background: transparent; border-radius: 12px; }")
 
     def enterEvent(self, event: QEnterEvent) -> None:  # noqa: N802
         self._hovered = True
