@@ -5,7 +5,7 @@ Usa Qt.ToolTip sem roubar foco nem alterar a geometria do main_card.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, Signal
+from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPropertyAnimation, QRect, Qt, Signal
 from PySide6.QtGui import QEnterEvent, QGuiApplication, QWheelEvent
 from PySide6.QtWidgets import QFrame, QLayout, QStyleFactory, QVBoxLayout, QWidget
 
@@ -44,6 +44,8 @@ class AnchoredHoverPopup(QWidget):
         self.setMouseTracking(True)
 
         self._emitted_closed: bool = False
+        self._pointer_inside: bool = False
+        self._watched_window = None
         self._expand_anim: QPropertyAnimation | None = None
 
         root = QVBoxLayout(self)
@@ -148,15 +150,48 @@ class AnchoredHoverPopup(QWidget):
             self._emitted_closed = True
             self.closed.emit()
 
+    def is_pointer_inside(self) -> bool:
+        """Retorna True se o ponteiro está atualmente sobre a superfície do popup."""
+        return self._pointer_inside
+
+    def _install_window_filter(self) -> None:
+        win = self.windowHandle()
+        if win is not None and win is not self._watched_window:
+            if self._watched_window is not None:
+                try:
+                    self._watched_window.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+            self._watched_window = win
+            win.installEventFilter(self)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if watched is self._watched_window:
+            etype = event.type()
+            if etype == QEvent.Type.Enter:
+                self._pointer_inside = True
+                self.pointer_entered.emit()
+            elif etype == QEvent.Type.Leave:
+                self._pointer_inside = False
+                self.pointer_left.emit()
+        return super().eventFilter(watched, event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._install_window_filter()
+
     def enterEvent(self, event: QEnterEvent) -> None:  # noqa: N802
+        self._pointer_inside = True
         self.pointer_entered.emit()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
+        self._pointer_inside = False
         self.pointer_left.emit()
         super().leaveEvent(event)
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        self._pointer_inside = False
         if not self._emitted_closed:
             self._emitted_closed = True
             self.closed.emit()
