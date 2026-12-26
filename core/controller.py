@@ -189,6 +189,7 @@ class Controller(QObject):
         self._sidebar.app_mute_toggled.connect(self._audio.toggle_stream_mute)
         self._sidebar.master_mute_requested.connect(self._audio.toggle_master_mute)
         self._sidebar.mic_mute_requested.connect(self._audio.toggle_mic_mute)
+        self._sidebar.mic_gain_adjusted.connect(self._audio.adjust_mic_volume)
         self._sidebar.output_cycle_requested.connect(self._audio.cycle_default_sink)
         self._sidebar.sink_selected.connect(self._audio.set_default_sink)
         self._sidebar.source_selected.connect(self._audio.set_default_source)
@@ -274,6 +275,7 @@ class Controller(QObject):
             self._audio.get_sources(),
             self._audio.is_mic_muted(),
             global_pos,
+            mic_volume=self._audio.get_mic_volume(),
         )
 
     def _on_player_menu_requested(self, global_pos: QPoint) -> None:

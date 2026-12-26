@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QMenu,
+    QPushButton,
     QSizePolicy,
     QSlider,
     QStyleFactory,
@@ -129,6 +130,7 @@ class SidebarWindow(QWidget):
     app_mute_toggled   = Signal(int)  # index do stream PulseAudio
     master_mute_requested = Signal()  # toggle do volume master global
     mic_mute_requested = Signal()     # toggle do microfone global
+    mic_gain_adjusted  = Signal(int)  # ajuste relativo do ganho do microfone (delta %)
     output_cycle_requested = Signal() # toggle de saída de áudio
     output_menu_requested = Signal(QPoint)
     mic_menu_requested    = Signal(QPoint)
@@ -1352,13 +1354,17 @@ class SidebarWindow(QWidget):
 
         self._popup_menu(menu, global_pos)
 
+    MIC_GAIN_STEP: int = 5
+    MIC_GAIN_MAX: int = 150
+
     def show_mic_menu(
         self,
         sources: list[dict[str, Any]],
         mic_muted: bool,
         global_pos: QPoint,
+        mic_volume: int = 100,
     ) -> None:
-        """Abre menu de contexto com seleção direta de entrada (microfone)."""
+        """Abre menu de contexto com seleção direta de entrada (microfone) e ajuste de ganho."""
         menu = self._build_context_menu()
         header = menu.addAction("Entrada (Microfone)")
         header.setEnabled(False)
@@ -1376,6 +1382,67 @@ class SidebarWindow(QWidget):
         else:
             empty = menu.addAction("Nenhum microfone detectado")
             empty.setEnabled(False)
+
+        menu.addSeparator()
+
+        # Controle inline de ganho (- / +) no estilo Subtle Menu
+        gain_state = {"vol": max(0, min(self.MIC_GAIN_MAX, int(mic_volume)))}
+        gain_container = QWidget(menu)
+        gain_layout = QHBoxLayout(gain_container)
+        gain_layout.setContentsMargins(12, 4, 12, 4)
+        gain_layout.setSpacing(6)
+
+        btn_style = f"""
+            QPushButton {{
+                background-color: #313244;
+                color: #cdd6f4;
+                border: 1px solid #45475a;
+                border-radius: 6px;
+                font-size: 13px;
+                font-weight: bold;
+                padding: 0px;
+            }}
+            QPushButton:hover {{
+                background-color: #45475a;
+                color: {self._primary_color};
+                border-color: {self._primary_color};
+            }}
+        """
+
+        btn_minus = QPushButton("−", gain_container)
+        btn_minus.setObjectName("micGainMinus")
+        btn_minus.setFixedSize(24, 22)
+        btn_minus.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_minus.setStyleSheet(btn_style)
+
+        lbl_gain = QLabel(f"Ganho: {gain_state['vol']}%", gain_container)
+        lbl_gain.setObjectName("micGainLabel")
+        lbl_gain.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_gain.setMinimumWidth(84)
+        lbl_gain.setStyleSheet("color: #cdd6f4; font-size: 11px;")
+
+        btn_plus = QPushButton("+", gain_container)
+        btn_plus.setObjectName("micGainPlus")
+        btn_plus.setFixedSize(24, 22)
+        btn_plus.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_plus.setStyleSheet(btn_style)
+
+        def _adjust(delta: int) -> None:
+            new_vol = max(0, min(self.MIC_GAIN_MAX, gain_state["vol"] + delta))
+            gain_state["vol"] = new_vol
+            lbl_gain.setText(f"Ganho: {new_vol}%")
+            self.mic_gain_adjusted.emit(delta)
+
+        btn_minus.clicked.connect(lambda: _adjust(-self.MIC_GAIN_STEP))
+        btn_plus.clicked.connect(lambda: _adjust(self.MIC_GAIN_STEP))
+
+        gain_layout.addWidget(btn_minus)
+        gain_layout.addWidget(lbl_gain, 1)
+        gain_layout.addWidget(btn_plus)
+
+        gain_action = QWidgetAction(menu)
+        gain_action.setDefaultWidget(gain_container)
+        menu.addAction(gain_action)
 
         menu.addSeparator()
         act_mute_mic = menu.addAction("Desmutar Microfone" if mic_muted else "Mutar Microfone")

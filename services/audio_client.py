@@ -83,6 +83,7 @@ class _AudioWorker(QObject):
     master_mute_changed   = Signal(bool)
     app_volumes_changed   = Signal(list)
     mic_mute_changed      = Signal(bool)  # estado de mute do microfone padrão
+    mic_volume_changed    = Signal(int)   # ganho da source padrão (0–150)
     sync_completed        = Signal()
 
     def __init__(self) -> None:
@@ -98,6 +99,7 @@ class _AudioWorker(QObject):
         self._last_master_mute: bool | None    = None
         self._last_apps:        list[dict[str, Any]] = []
         self._last_mic_mute:    bool | None    = None
+        self._last_mic_vol:     int            = 100
         self._sinks_cache:      list[dict[str, Any]] = []
         self._sources_cache:    list[dict[str, Any]] = []
         self._last_balance:     float                = 0.0
@@ -300,6 +302,12 @@ class _AudioWorker(QObject):
                     if muted != self._last_mic_mute:
                         self._last_mic_mute = muted
                         self.mic_mute_changed.emit(muted)
+                    ch_vals = list(src.volume.values)
+                    if ch_vals:
+                        vol_pct = max(0, min(150, round((sum(ch_vals) / len(ch_vals)) * 100)))
+                        if vol_pct != self._last_mic_vol:
+                            self._last_mic_vol = vol_pct
+                            self.mic_volume_changed.emit(vol_pct)
                     break
         except (pulsectl.PulseError, OSError):
             raise
@@ -387,6 +395,46 @@ class _AudioWorker(QObject):
         except Exception as e:
             print(f"[PEEK:Audio] Erro ao alternar mute do mic: {e}")
 
+    @Slot(int)
+    def set_mic_volume(self, value: int) -> None:
+        """Define o ganho da source padrão (microfone) entre 0% e 150%."""
+        target = max(0, min(150, int(value)))
+        try:
+            with pulsectl.Pulse('peek-mic-writer') as p:
+                server_info = p.server_info()
+                default_src = server_info.default_source_name
+                for src in p.source_list():
+                    if src.name == default_src:
+                        n_ch = max(1, len(src.volume.values))
+                        p.volume_set(src, pulsectl.PulseVolumeInfo(target / 100.0, n_ch))
+                        if target != self._last_mic_vol:
+                            self._last_mic_vol = target
+                            self.mic_volume_changed.emit(target)
+                        break
+        except Exception as e:
+            print(f"[PEEK:Audio] Erro ao definir ganho do mic: {e}")
+
+    @Slot(int)
+    def adjust_mic_volume(self, delta: int) -> int:
+        """Ajusta o ganho do microfone padrão por delta (ex.: -5 / +5), clampado em 0–150%."""
+        new_vol = max(0, min(150, self._last_mic_vol + int(delta)))
+        try:
+            with pulsectl.Pulse('peek-mic-writer') as p:
+                server_info = p.server_info()
+                default_src = server_info.default_source_name
+                for src in p.source_list():
+                    if src.name == default_src:
+                        ch_vals = list(src.volume.values)
+                        cur_pct = round((sum(ch_vals) / len(ch_vals)) * 100) if ch_vals else self._last_mic_vol
+                        new_vol = max(0, min(150, cur_pct + int(delta)))
+                        p.volume_set(src, pulsectl.PulseVolumeInfo(new_vol / 100.0, max(1, len(ch_vals))))
+                        self._last_mic_vol = new_vol
+                        self.mic_volume_changed.emit(new_vol)
+                        break
+        except Exception as e:
+            print(f"[PEEK:Audio] Erro ao ajustar ganho do mic: {e}")
+        return new_vol
+
     @Slot()
     def cycle_default_sink(self) -> None:
         """Alterna a saída de áudio para o próximo Sink disponível e move os streams ativos."""
@@ -437,6 +485,9 @@ class _AudioWorker(QObject):
 
     def is_mic_muted(self) -> bool:
         return bool(self._last_mic_mute)
+
+    def get_mic_volume(self) -> int:
+        return int(self._last_mic_vol)
 
     def get_master_balance(self) -> float:
         return self._last_balance
@@ -610,6 +661,7 @@ class AudioClient(QObject):
     master_mute_changed   = Signal(bool)
     app_volumes_changed   = Signal(list)
     mic_mute_changed      = Signal(bool)  # estado de mute do microfone
+    mic_volume_changed    = Signal(int)   # ganho do microfone (0–150)
     sync_completed        = Signal()
     _req_set_polling      = Signal(bool)
 
@@ -627,6 +679,7 @@ class AudioClient(QObject):
         self._worker.master_mute_changed.connect(self.master_mute_changed)
         self._worker.app_volumes_changed.connect(self.app_volumes_changed)
         self._worker.mic_mute_changed.connect(self.mic_mute_changed)
+        self._worker.mic_volume_changed.connect(self.mic_volume_changed)
         self._worker.sync_completed.connect(self.sync_completed)
         self._req_set_polling.connect(
             self._worker.set_polling_active,
@@ -684,6 +737,18 @@ class AudioClient(QObject):
         self._worker.mark_user_write()
         self._worker.toggle_mic_mute()
 
+    @Slot(int)
+    def set_mic_volume(self, value: int) -> None:
+        """Define o ganho da source padrão (microfone) entre 0% e 150%. Thread-safe."""
+        self._worker.mark_user_write()
+        self._worker.set_mic_volume(value)
+
+    @Slot(int)
+    def adjust_mic_volume(self, delta: int) -> int:
+        """Ajusta o ganho do microfone padrão por delta (ex.: -5 / +5). Thread-safe."""
+        self._worker.mark_user_write()
+        return self._worker.adjust_mic_volume(delta)
+
     @Slot()
     def cycle_default_sink(self) -> None:
         """Avança para a próxima saída de áudio e move os streams. Thread-safe."""
@@ -715,6 +780,9 @@ class AudioClient(QObject):
 
     def is_mic_muted(self) -> bool:
         return self._worker.is_mic_muted()
+
+    def get_mic_volume(self) -> int:
+        return self._worker.get_mic_volume()
 
     def get_master_balance(self) -> float:
         return self._worker.get_master_balance()

@@ -979,5 +979,78 @@ class TestMprisNavigationCaps(unittest.TestCase):
         client.deleteLater()
 
 
+class TestMicGainMenuAndAudio(unittest.TestCase):
+    def test_mic_menu_gain_buttons_emit_and_update_label(self) -> None:
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QLabel, QPushButton, QWidget
+
+        anchor = QWidget()
+        anchor.resize(400, 300)
+        sb = SidebarWindow(anchor, use_layer_shell=False)
+        sb._is_visible = True
+        deltas: list[int] = []
+        sb.mic_gain_adjusted.connect(deltas.append)
+
+        sb.show_mic_menu(
+            [{"name": "alsa_input.test", "description": "Test Mic", "is_default": True}],
+            False,
+            QPoint(50, 50),
+            mic_volume=100,
+        )
+        _APP.processEvents()
+
+        self.assertTrue(sb.has_open_menu())
+        menu = sb._tracked_menus[0]
+        btn_minus = menu.findChild(QPushButton, "micGainMinus")
+        btn_plus = menu.findChild(QPushButton, "micGainPlus")
+        lbl_gain = menu.findChild(QLabel, "micGainLabel")
+        self.assertIsNotNone(btn_minus)
+        self.assertIsNotNone(btn_plus)
+        self.assertIsNotNone(lbl_gain)
+        self.assertEqual(lbl_gain.text(), "Ganho: 100%")
+
+        btn_plus.click()
+        self.assertEqual(lbl_gain.text(), "Ganho: 105%")
+        btn_minus.click()
+        btn_minus.click()
+        self.assertEqual(lbl_gain.text(), "Ganho: 95%")
+        self.assertEqual(deltas, [5, -5, -5])
+
+        menu.close()
+        sb.deleteLater()
+        anchor.deleteLater()
+
+    def test_audio_worker_adjust_and_set_mic_volume(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from services.audio_client import _AudioWorker
+
+        worker = _AudioWorker()
+        src = SimpleNamespace(name="alsa_input.test", volume=SimpleNamespace(values=[0.8, 0.8]), mute=0)
+        fake_pulse = MagicMock()
+        fake_pulse.__enter__.return_value = fake_pulse
+        fake_pulse.__exit__.return_value = False
+        fake_pulse.server_info.return_value = SimpleNamespace(default_source_name="alsa_input.test")
+        fake_pulse.source_list.return_value = [src]
+
+        emitted: list[int] = []
+        worker.mic_volume_changed.connect(emitted.append)
+
+        with patch("services.audio_client.pulsectl.Pulse", return_value=fake_pulse) as pulse_cls:
+            new_vol = worker.adjust_mic_volume(10)
+            self.assertEqual(new_vol, 90)
+            self.assertEqual(worker.get_mic_volume(), 90)
+            pulse_cls.assert_called_with("peek-mic-writer")
+            fake_pulse.volume_set.assert_called_once()
+
+            worker.set_mic_volume(200)
+            self.assertEqual(worker.get_mic_volume(), 150)
+
+            worker.set_mic_volume(-10)
+            self.assertEqual(worker.get_mic_volume(), 0)
+
+        self.assertEqual(emitted, [90, 150, 0])
+
+
 if __name__ == "__main__":
     unittest.main()
