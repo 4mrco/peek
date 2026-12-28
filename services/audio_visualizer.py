@@ -2,7 +2,10 @@
 
 Regras de projeto:
 - Preferência estrita por stream do player MPRIS ativo (via `pw-cat --target=0` +
-  `node.autoconnect=false node.passive=true stream.dont-reconnect=true` + `pw-link`).
+  `node.autoconnect=false node.passive=true stream.dont-reconnect=true` +
+  `media.class=Stream/Input/Audio/Internal` + `pw-link`).
+  O `media.class=Stream/Input/Audio/Internal` evita que o `pipewire-pulse` exponha
+  o nó como `source-output` (o que acenderia o ícone de microfone na bandeja do KDE).
 - Sem fallback silencioso para monitor do sink do sistema ou microfone: se não houver
   stream PipeWire compatível com o player MPRIS, emite status `"unavailable"` e
   mantém as barras zeradas.
@@ -510,7 +513,8 @@ class AudioVisualizer(QObject):
 
         props = (
             f"{{ node.name={self._node_name} node.autoconnect=false "
-            "node.passive=true stream.dont-reconnect=true }"
+            "node.passive=true stream.dont-reconnect=true "
+            "media.class=Stream/Input/Audio/Internal }"
         )
         cmd = [
             "pw-cat",

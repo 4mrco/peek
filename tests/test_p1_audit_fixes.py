@@ -155,11 +155,17 @@ class TestP105AudioVisualizerAsyncAndIdleTimer(unittest.TestCase):
             patch.object(vis, "_query_pipewire_streams", return_value=streams),
             patch.object(vis, "_resolve_mpris_pid", return_value=1234),
             patch.object(vis, "_link_capture_ports", return_value=True),
-            patch("services.audio_visualizer.subprocess.Popen", return_value=fake_proc),
+            patch("services.audio_visualizer.subprocess.Popen", return_value=fake_proc) as popen_mock,
         ):
             vis.set_overlay_visible(True)
             ok = _wait_until(lambda: vis.status == "active", timeout_ms=1500)
             self.assertTrue(ok)
+            cmd = popen_mock.call_args[0][0]
+            props_arg = cmd[cmd.index("-P") + 1]
+            self.assertIn("media.class=Stream/Input/Audio/Internal", props_arg)
+            self.assertIn("node.autoconnect=false", props_arg)
+            self.assertIn("node.passive=true", props_arg)
+            self.assertIn("stream.dont-reconnect=true", props_arg)
             self.assertTrue(vis.is_capturing)
             self.assertTrue(vis._frame_timer.isActive())
             self.assertFalse(vis._retry_timer.isActive())
