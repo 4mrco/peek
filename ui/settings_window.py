@@ -17,7 +17,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from ui.components.clickable_icon import ClickableLabel
+from ui.components.clickable_icon import ClickableLabel, is_safe_regular_file
 from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, Qt, Signal, Slot, QTimer
 from PySide6.QtDBus import QDBusConnection, QDBusInterface
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter
@@ -856,7 +856,13 @@ class ControlCenter(QWidget):
             icon_lbl = QLabel()
             icon_lbl.setFixedSize(18, 18)
             icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            ic = QIcon(desc.icon) if Path(desc.icon).expanduser().is_file() else QIcon.fromTheme(desc.icon)
+            icon_path = Path(desc.icon).expanduser()
+            if is_safe_regular_file(icon_path):
+                ic = QIcon(str(icon_path))
+            elif icon_path.is_symlink() or icon_path.exists():
+                ic = QIcon()
+            else:
+                ic = QIcon.fromTheme(desc.icon)
             if ic.isNull():
                 ic = QIcon.fromTheme("applications-other")
             if not ic.isNull():
@@ -875,6 +881,27 @@ class ControlCenter(QWidget):
 
             tag_lbl = QLabel("Built-in" if desc.kind == "builtin" else "JSON")
             tag_lbl.setObjectName("badgeSoon")
+            if desc.kind == "declarative" and isinstance(desc.manifest, dict):
+                cmds: list[str] = []
+                for key in ("status", "left_click"):
+                    cfg = desc.manifest.get(key)
+                    if isinstance(cfg, dict) and isinstance(cfg.get("argv"), list):
+                        cmds.append(f"{key}: {' '.join(cfg['argv'])}")
+                hover_cfg = desc.manifest.get("hover")
+                if isinstance(hover_cfg, dict) and isinstance(hover_cfg.get("cmd_argv"), list):
+                    cmds.append(f"hover: {' '.join(hover_cfg['cmd_argv'])}")
+                wheel_cfg = desc.manifest.get("wheel")
+                if isinstance(wheel_cfg, dict):
+                    for wkey in ("up_argv", "down_argv"):
+                        if isinstance(wheel_cfg.get(wkey), list):
+                            cmds.append(f"wheel.{wkey}: {' '.join(wheel_cfg[wkey])}")
+                right_cfg = desc.manifest.get("right_click")
+                if isinstance(right_cfg, dict) and isinstance(right_cfg.get("menu"), list):
+                    for item in right_cfg["menu"]:
+                        if isinstance(item, dict) and isinstance(item.get("argv"), list):
+                            cmds.append(f"menu: {' '.join(item['argv'])}")
+                if cmds:
+                    tag_lbl.setToolTip("Comandos declarados:\n" + "\n".join(cmds[:8]))
             title_row.addWidget(tag_lbl)
             title_row.addStretch()
             text_col.addLayout(title_row)

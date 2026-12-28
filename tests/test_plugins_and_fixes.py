@@ -917,10 +917,17 @@ class TestDividerAndAudioVisualizer(unittest.TestCase):
             self.assertEqual(q_mock.call_count, 0)
             self.assertFalse(vis._frame_timer.isActive())
 
-            vis.set_enabled(True)  # habilitado + visível + tocando -> tenta match, sem fallback
+            vis.set_enabled(True)  # habilitado + visível + tocando -> tenta match assíncrono, sem fallback
+            import time
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and (q_mock.call_count < 1 or vis.status != "unavailable"):
+                _APP.processEvents()
+                time.sleep(0.01)
+            _APP.processEvents()
             self.assertGreaterEqual(q_mock.call_count, 1)
             self.assertEqual(vis.status, "unavailable")
             self.assertFalse(vis.is_capturing)
+            self.assertFalse(vis._frame_timer.isActive())
 
             vis.set_overlay_visible(False)
             self.assertFalse(vis._frame_timer.isActive())

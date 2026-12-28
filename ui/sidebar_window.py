@@ -174,6 +174,7 @@ class SidebarWindow(QWidget):
         self._tracked_menus: list[QMenu] = []
         self._hovered_menus: set[int] = set()
         self._menu_window_map: dict[int, QMenu] = {}
+        self._menu_requested_pos: dict[int, QPoint] = {}
         self._menu_opened_at: float = 0.0
         self._menu_away_timer = QTimer(self)
         self._menu_away_timer.setSingleShot(True)
@@ -258,31 +259,59 @@ class SidebarWindow(QWidget):
         elif button == Qt.MouseButton.RightButton:
             target.rightClicked.emit()
 
-    def _apply_no_shadow_menu_style(self, menu: QMenu, fallback_qss: str = "") -> None:
+    def _apply_no_shadow_menu_style(
+        self,
+        menu: QMenu,
+        fallback_qss: str = "",
+        override_qss: str | None = None,
+    ) -> None:
         menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         menu.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint, True)
         if not menu.property("_peek_no_shadow_styled"):
             style = QStyleFactory.create("Fusion")
             if style is not None:
                 style.setParent(menu)
-                saved_qss = menu.styleSheet() or fallback_qss
-                if saved_qss:
+                target_qss = (
+                    override_qss
+                    if override_qss is not None
+                    else (menu.styleSheet() or fallback_qss)
+                )
+                if target_qss:
                     menu.setStyleSheet("")
                 app_style = QApplication.style()
                 if app_style is not None:
                     app_style.unpolish(menu)
                 menu.setStyle(style)
-                if saved_qss:
-                    menu.setStyleSheet(saved_qss)
+                if target_qss:
+                    menu.setStyleSheet(target_qss)
             menu.setProperty("_peek_no_shadow_styled", True)
+        elif override_qss is not None:
+            menu.setStyleSheet(override_qss)
         elif fallback_qss and not menu.styleSheet():
             menu.setStyleSheet(fallback_qss)
 
     def _menu_visible_rect(self, menu: QMenu) -> QRect:
-        tol = self.POPUP_HOVER_TOLERANCE_PX
-        if menu.width() > 2 * tol and menu.height() > 2 * tol:
+        margin_prop = menu.property("_peek_margin_px")
+        tol = int(margin_prop) if margin_prop is not None else self.POPUP_HOVER_TOLERANCE_PX
+        if tol > 0 and menu.width() > 2 * tol and menu.height() > 2 * tol:
             return menu.rect().adjusted(tol, tol, -tol, -tol)
         return menu.rect()
+
+    def _is_layer_shell_menu_coords_reliable(
+        self, menu_obj: QMenu, local_menu: QPoint, local_sb: QPoint
+    ) -> bool:
+        """Verifica se QMenu e SidebarWindow compartilham o mesmo referencial sob LayerShell."""
+        if not self._use_layer_shell:
+            return True
+        requested = self._menu_requested_pos.get(id(menu_obj))
+        if requested is None:
+            return False
+        actual = menu_obj.geometry().topLeft()
+        if (actual - requested).manhattanLength() > 2:
+            return False
+        if (local_sb - (requested + local_menu)).manhattanLength() > 2:
+            return False
+        return True
 
     def _install_menu_window_filter(self, menu: QMenu) -> None:
         handle = menu.windowHandle()
@@ -300,6 +329,8 @@ class SidebarWindow(QWidget):
             self._menu_away_timer.stop()
             self._menu_grace_timer.stop()
             return
+        valid_ids = {id(m) for m in self._tracked_menus if isValid(m)}
+        self._hovered_menus &= valid_ids
         if self._window_pointer_inside or self._hovered_menus:
             return
         elapsed = time.monotonic() - self._menu_opened_at
@@ -341,7 +372,7 @@ class SidebarWindow(QWidget):
                 if is_widget_target and etype == QEvent.Type.Show:
                     self._install_menu_window_filter(menu_obj)
                 elif etype == QEvent.Type.Enter:
-                    self._hovered_menus = {id(menu_obj)}
+                    self._hovered_menus.add(id(menu_obj))
                     self._window_pointer_inside = False
                     self._menu_away_timer.stop()
                     self._menu_grace_timer.stop()
@@ -369,13 +400,25 @@ class SidebarWindow(QWidget):
                         )
                         if inside_any_menu:
                             self._window_pointer_inside = False
-                            if menu_obj.isVisible() and menu_obj.rect().contains(menu_obj.mapFromGlobal(gpos)):
-                                self._hovered_menus = {id(menu_obj)}
+                            for m in self._tracked_menus:
+                                if (
+                                    isValid(m)
+                                    and m.isVisible()
+                                    and m.rect().contains(m.mapFromGlobal(gpos))
+                                ):
+                                    self._hovered_menus.add(id(m))
                             self._menu_away_timer.stop()
                             self._menu_grace_timer.stop()
                         else:
+                            local_menu = (
+                                event.position().toPoint()
+                                if hasattr(event, "position")
+                                else menu_obj.mapFromGlobal(gpos)
+                            )
                             local_sb = self.mapFromGlobal(gpos)
-                            if self.rect().contains(local_sb):
+                            if self._is_layer_shell_menu_coords_reliable(
+                                menu_obj, local_menu, local_sb
+                            ) and self.rect().contains(local_sb):
                                 self._hovered_menus.clear()
                                 self._window_pointer_inside = True
                                 self._menu_away_timer.stop()
@@ -401,7 +444,22 @@ class SidebarWindow(QWidget):
                             for m in self._tracked_menus
                         )
                         if not inside_visible_menu:
+                            local_menu = (
+                                event.position().toPoint()
+                                if hasattr(event, "position")
+                                else menu_obj.mapFromGlobal(gpos)
+                            )
                             local_sb = self.mapFromGlobal(gpos)
+                            coords_reliable = self._is_layer_shell_menu_coords_reliable(
+                                menu_obj, local_menu, local_sb
+                            )
+                            if not coords_reliable:
+                                self._window_pointer_inside = False
+                                self._hovered_menus.clear()
+                                if inside_margin_surface:
+                                    self._close_tracked_menus()
+                                    return True
+                                return super().eventFilter(watched, event)
                             inside_sb = self.rect().contains(local_sb)
                             self._debug_menu(
                                 f"menu {id(menu_obj):x} PRESS outside_visible margin={inside_margin_surface} "
@@ -797,6 +855,7 @@ class SidebarWindow(QWidget):
         if self._use_layer_shell:
             self.main_card.updateGeometry()
             if self.main_card.layout():
+                self.main_card.layout().invalidate()
                 self.main_card.layout().activate()
             card_sz = self.main_card.sizeHint()
             win_w = card_sz.width() + self._hover_margin()
@@ -910,12 +969,6 @@ class SidebarWindow(QWidget):
         self.setGeometry(off_rect)
         self.show()
 
-        # [WAYLAND/KWIN BYPASS]
-        # O KWin tem um bug agressivo de Smart Placement que pode sobrescrever a 
-        # geometria no exato instante em que o XDG Toplevel é mapeado.
-        # Empurrar a definição para o próximo ciclo de eventos anula isso.
-        QTimer.singleShot(50, lambda: self.setGeometry(off_rect))
-
         self._animation.stop()
         self._animation.setStartValue(off_rect)
         self._animation.setEndValue(on_rect)
@@ -994,6 +1047,8 @@ class SidebarWindow(QWidget):
                 
                 self._app_sliders[idx] = slider
                 self._mixer_layout.addWidget(slider, 0, Qt.AlignmentFlag.AlignVCenter)
+                if self._is_visible:
+                    slider.show()
                 layout_changed = True
 
         if layout_changed:
@@ -1134,20 +1189,15 @@ class SidebarWindow(QWidget):
             self._active_hover_popup = None
             popup.close_popup()
 
-    def _build_context_menu(self) -> QMenu:
-        """Cria QMenu nativo estilizado e não-bloqueante com guarda de auto-hide."""
-        menu = QMenu(self)
-        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self._apply_no_shadow_menu_style(menu)
-        menu.setStyleSheet(
-            f"""
+    def _context_menu_qss(self, margin_px: int) -> str:
+        return f"""
             QMenu {{
                 background-color: #181825;
                 color: #cdd6f4;
                 border: 1px solid #313244;
                 border-radius: 10px;
                 padding: 6px;
-                margin: {self.POPUP_HOVER_TOLERANCE_PX}px;
+                margin: {margin_px}px;
                 font-size: 12px;
             }}
             QMenu::item {{
@@ -1167,7 +1217,13 @@ class SidebarWindow(QWidget):
                 margin: 4px 8px;
             }}
             """
-        )
+
+    def _build_context_menu(self) -> QMenu:
+        """Cria QMenu nativo estilizado e não-bloqueante com guarda de auto-hide."""
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._apply_no_shadow_menu_style(menu)
+        menu.setStyleSheet(self._context_menu_qss(self.POPUP_HOVER_TOLERANCE_PX))
         return menu
 
     def _popup_menu(self, menu: QMenu, global_pos: QPoint) -> None:
@@ -1185,10 +1241,16 @@ class SidebarWindow(QWidget):
 
         tracked = [menu, *menu.findChildren(QMenu)]
         root_qss = menu.styleSheet()
+        sub_qss = self._context_menu_qss(0)
         for m in tracked:
-            # Margem de tolerância (QSS margin) fica dentro da superfície do menu: transparente,
-            # com estilo Fusion aplicado antes/após unpolish para evitar sombra KWin/Breeze.
-            self._apply_no_shadow_menu_style(m, fallback_qss=root_qss)
+            # Margem de tolerância (QSS margin) fica apenas no menu raiz; submenus usam
+            # margin 0px para evitar vão transparente de 40px entre pai e filho.
+            if m is menu:
+                m.setProperty("_peek_margin_px", self.POPUP_HOVER_TOLERANCE_PX)
+                self._apply_no_shadow_menu_style(m, fallback_qss=root_qss)
+            else:
+                m.setProperty("_peek_margin_px", 0)
+                self._apply_no_shadow_menu_style(m, override_qss=sub_qss)
             if m not in self._tracked_menus:
                 self._tracked_menus.append(m)
                 m.installEventFilter(self)
@@ -1208,6 +1270,7 @@ class SidebarWindow(QWidget):
                 return
             for m in tracked:
                 self._hovered_menus.discard(id(m))
+                self._menu_requested_pos.pop(id(m), None)
                 if m in self._tracked_menus:
                     self._tracked_menus.remove(m)
                 for wh_id, mapped_m in list(self._menu_window_map.items()):
@@ -1229,7 +1292,25 @@ class SidebarWindow(QWidget):
         menu.destroyed.connect(_on_close)
         # O cartão visível começa após a margem de tolerância: compensa para alinhar ao ícone
         tol = self.POPUP_HOVER_TOLERANCE_PX
-        menu.popup(global_pos - QPoint(tol, tol))
+        popup_pos = global_pos - QPoint(tol, tol)
+        if self._use_layer_shell:
+            menu_sz = menu.sizeHint()
+            if self.width() >= menu_sz.width():
+                clamped_x = max(0, min(popup_pos.x(), self.width() - menu_sz.width()))
+            else:
+                clamped_x = (
+                    0
+                    if self._trigger_edge == "TopLeft"
+                    else (self.width() - menu_sz.width())
+                )
+            popup_pos.setX(clamped_x)
+            screen = self.screen() or QGuiApplication.primaryScreen()
+            if screen is not None:
+                max_y = screen.availableGeometry().height() - self.TOP_OFFSET - menu_sz.height()
+                if popup_pos.y() > max_y:
+                    popup_pos.setY(max(-self.TOP_OFFSET, max_y))
+            self._menu_requested_pos[id(menu)] = QPoint(popup_pos)
+        menu.popup(popup_pos)
         self._install_menu_window_filter(menu)
 
     def _on_menu_about_to_show(self) -> None:

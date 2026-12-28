@@ -12,7 +12,12 @@ from PySide6.QtCore import QProcess, QRect, QTimer, Qt
 from PySide6.QtWidgets import QLabel, QWidget
 
 from core.plugins.base import BasePlugin, PluginContext, PluginDescriptor
-from core.plugins.registry import BUILTIN_DESCRIPTORS, validate_declarative_manifest
+from core.plugins.registry import (
+    BUILTIN_DESCRIPTORS,
+    MAX_MANIFEST_BYTES,
+    read_regular_file_bytes,
+    validate_declarative_manifest,
+)
 from ui.components.clickable_icon import PluginIcon
 
 MIN_TIMEOUT_MS = 100
@@ -75,8 +80,9 @@ class DeclarativePlugin(BasePlugin):
         cls, path: Path, expected_id: str | None = None
     ) -> dict[str, Any]:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw_bytes = read_regular_file_bytes(path, MAX_MANIFEST_BYTES)
+            data = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             print(f"[PEEK:Plugins] Erro ao ler '{path.name}': {exc}")
             return {}
         return cls._validate_manifest_dict(data, expected_id=expected_id)

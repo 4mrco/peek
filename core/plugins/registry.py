@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
 from core.config import PLUGIN_ID_RE
 from core.plugins.base import PluginDescriptor
 
+MAX_MANIFEST_BYTES: int = 64 * 1024
 DECLARATIVE_PLUGINS_DIR: Path = Path.home() / ".config" / "peek" / "plugins"
 GLIMPSE_ICONS_DIR: Path = (
     Path(__file__).resolve().parent.parent.parent / "assets" / "icons" / "glimpses"
@@ -158,6 +161,31 @@ def validate_declarative_manifest(
     return data, None
 
 
+def read_regular_file_bytes(path: Path, max_bytes: int) -> bytes:
+    """Lê até max_bytes de arquivo regular sem seguir symlinks nem bloquear em FIFOs."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("não é arquivo regular")
+        if st.st_size > max_bytes:
+            raise ValueError(f"excede limite de {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(8192, (max_bytes + 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"excede limite de {max_bytes} bytes")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def discover_declarative(
     plugins_dir: Path = DECLARATIVE_PLUGINS_DIR,
 ) -> list[PluginDescriptor]:
@@ -170,11 +198,10 @@ def discover_declarative(
     discovered: list[PluginDescriptor] = []
 
     for json_path in sorted(plugins_dir.glob("*.json")):
-        if not json_path.is_file():
-            continue
         try:
-            raw = json.loads(json_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw_bytes = read_regular_file_bytes(json_path, MAX_MANIFEST_BYTES)
+            raw = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             print(f"[PEEK:Plugins] Ignorando '{json_path.name}': erro JSON ({exc})")
             continue
 

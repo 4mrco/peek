@@ -95,6 +95,8 @@ class BluetoothPlugin(BasePlugin):
         super().__init__(descriptor, ctx)
         self._icon: PluginIcon | None = None
         self._powered: bool = False
+        self._active_procs: set[QProcess] = set()
+        self._torn_down: bool = False
 
     def create_icon(self, parent: QWidget) -> PluginIcon:
         icon = PluginIcon(parent)
@@ -203,33 +205,102 @@ class BluetoothPlugin(BasePlugin):
         self.ctx.popup_menu(menu, pos)
 
     def _toggle_power(self, adapter_path: str, target: bool, anchor_rect: QRect | None = None) -> None:
-        val = "true" if target else "false"
-        # Adaptador soft-blocked (rfkill) rejeita Powered=true: desbloqueia antes.
-        cmd = f"busctl --system set-property org.bluez {adapter_path} org.bluez.Adapter1 Powered b {val}"
-        if target:
-            cmd = "rfkill unblock bluetooth && " + cmd
-        proc = QProcess(self._icon)
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        if not isinstance(adapter_path, str) or not adapter_path.startswith("/"):
+            return
 
-        def _done(code: int, _status=None) -> None:
-            if code != 0:
-                out = bytes(proc.readAll()).decode(errors="replace").strip()
-                print(f"[PEEK:Bluetooth] ERRO ao {'ligar' if target else 'desligar'} (exit {code}): {out}")
+        def _refresh_and_maybe_reopen() -> None:
+            if self._torn_down:
+                return
             _adapter, powered, _devs = self._query_bluez()
             self._powered = powered
             if self._icon is not None:
                 self._icon.set_active_state(powered, self.ctx.accent_color)
                 self._icon.set_dimmed(not powered)
-            proc.deleteLater()
-            if anchor_rect is not None:
-                # Reabre o menu logo após fechar (antes do auto-hide de 350ms).
+            if anchor_rect is not None and self.ctx.is_overlay_visible():
+                # Só reabre o menu se a sidebar ainda estiver visível.
                 self._open_menu(anchor_rect)
 
-        proc.finished.connect(_done)
-        proc.errorOccurred.connect(
-            lambda err: print(f"[PEEK:Bluetooth] ERRO ao iniciar comando: {err}")
-        )
-        proc.start("sh", ["-c", cmd])
+        def _start_busctl() -> None:
+            if self._torn_down:
+                return
+            proc = QProcess(self._icon)
+            self._active_procs.add(proc)
+            proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+            state = {"handled": False}
+
+            def _cleanup() -> None:
+                self._active_procs.discard(proc)
+                proc.deleteLater()
+
+            def _done(code: int, _status=None) -> None:
+                if state["handled"]:
+                    return
+                state["handled"] = True
+                if code != 0:
+                    out = bytes(proc.readAll()).decode(errors="replace").strip()
+                    print(f"[PEEK:Bluetooth] ERRO ao {'ligar' if target else 'desligar'} (exit {code}): {out}")
+                _cleanup()
+                _refresh_and_maybe_reopen()
+
+            def _err(err: QProcess.ProcessError) -> None:
+                print(f"[PEEK:Bluetooth] ERRO ao iniciar busctl: {err}")
+                if err == QProcess.ProcessError.FailedToStart and not state["handled"]:
+                    state["handled"] = True
+                    _cleanup()
+                    _refresh_and_maybe_reopen()
+
+            proc.finished.connect(_done)
+            proc.errorOccurred.connect(_err)
+            proc.start(
+                "busctl",
+                [
+                    "--system",
+                    "set-property",
+                    "org.bluez",
+                    adapter_path,
+                    "org.bluez.Adapter1",
+                    "Powered",
+                    "b",
+                    "true" if target else "false",
+                ],
+            )
+
+        if target:
+            # Adaptador soft-blocked (rfkill) rejeita Powered=true: desbloqueia antes (sem sh -c).
+            rfkill_proc = QProcess(self._icon)
+            self._active_procs.add(rfkill_proc)
+            rfkill_proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+            rf_state = {"done": False}
+
+            def _rf_cleanup() -> None:
+                self._active_procs.discard(rfkill_proc)
+                rfkill_proc.deleteLater()
+
+            def _rf_done(code: int, _status=None) -> None:
+                _rf_cleanup()
+                if self._torn_down or rf_state["done"]:
+                    return
+                rf_state["done"] = True
+                if code == 0:
+                    _start_busctl()
+                else:
+                    out = bytes(rfkill_proc.readAll()).decode(errors="replace").strip()
+                    print(f"[PEEK:Bluetooth] ERRO ao desbloquear rfkill (exit {code}): {out}")
+                    _refresh_and_maybe_reopen()
+
+            def _rf_err(err: QProcess.ProcessError) -> None:
+                print(f"[PEEK:Bluetooth] ERRO ao iniciar rfkill: {err}")
+                if err == QProcess.ProcessError.FailedToStart and not rf_state["done"]:
+                    _rf_cleanup()
+                    if not self._torn_down:
+                        rf_state["done"] = True
+                        _start_busctl()
+
+            rfkill_proc.finished.connect(_rf_done)
+            rfkill_proc.errorOccurred.connect(_rf_err)
+            rfkill_proc.start("rfkill", ["unblock", "bluetooth"])
+        else:
+            _start_busctl()
 
     @staticmethod
     def _device_call(device_path: str, method: str) -> None:
@@ -239,4 +310,10 @@ class BluetoothPlugin(BasePlugin):
         )
 
     def teardown(self) -> None:
+        self._torn_down = True
+        for proc in list(self._active_procs):
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                proc.kill()
+            proc.deleteLater()
+        self._active_procs.clear()
         self._icon = None

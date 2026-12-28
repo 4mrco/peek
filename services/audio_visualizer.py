@@ -22,7 +22,7 @@ import time
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 SAMPLE_RATE: int = 48_000
 CHANNELS: int = 2
@@ -259,6 +259,7 @@ class AudioVisualizer(QObject):
 
     bands_updated = Signal(list)
     status_changed = Signal(str)  # "inactive" | "active" | "unavailable"
+    _capture_setup_finished = Signal(int, str)
 
     def __init__(self, parent: QObject | None = None, num_bands: int = NUM_BANDS) -> None:
         super().__init__(parent)
@@ -276,6 +277,11 @@ class AudioVisualizer(QObject):
         self._reader_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._buf_lock = threading.Lock()
+        self._capture_lock = threading.Lock()
+        self._capture_gen: int = 0
+        self._setup_in_progress: bool = False
+        self._setup_thread: threading.Thread | None = None
+        self._active_cancel_event: threading.Event | None = None
         self._ring = np.zeros(FFT_SIZE, dtype=np.float32)
         self._has_fresh_audio: bool = False
         self._last_audio_mono: float = 0.0
@@ -287,9 +293,39 @@ class AudioVisualizer(QObject):
         self._frame_timer.setInterval(FRAME_INTERVAL_MS)
         self._frame_timer.timeout.connect(self._on_frame_tick)
 
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.setInterval(int(STREAM_RETRY_SEC * 1000))
+        self._retry_timer.timeout.connect(self._on_retry_tick)
+
+        self._capture_setup_finished.connect(
+            self._on_capture_setup_finished, Qt.ConnectionType.QueuedConnection
+        )
+
     @property
     def is_capturing(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        proc = self._proc
+        return proc is not None and proc.poll() is None
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=0.3)
+        except OSError:
+            pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
 
     @property
     def status(self) -> str:
@@ -321,15 +357,20 @@ class AudioVisualizer(QObject):
         self._mpris_service = service or ""
         self._mpris_player_name = player_name or ""
         self._is_playing = bool(is_playing)
-        if player_changed and self.is_capturing:
-            self._stop_capture()
+        if player_changed:
+            self._last_capture_attempt = 0.0
+            self._retry_timer.stop()
+            if self.is_capturing or self._setup_in_progress:
+                self._stop_capture()
         self._reconcile_state()
 
     def _reconcile_state(self) -> None:
         # Estritamente dormente quando desabilitado ou overlay oculto.
         if not self._enabled or not self._overlay_visible:
             self._frame_timer.stop()
+            self._retry_timer.stop()
             self._stop_capture()
+            self._last_capture_attempt = 0.0
             if any(v > 0.0 for v in self._levels):
                 self._levels = [0.0] * self._num_bands
                 self.bands_updated.emit(list(self._levels))
@@ -337,18 +378,31 @@ class AudioVisualizer(QObject):
             return
 
         if not self._is_playing or not (self._mpris_service or self._mpris_player_name):
+            self._retry_timer.stop()
             self._stop_capture()
             self._set_status("inactive")
             if any(v > 0.0 for v in self._levels) and not self._frame_timer.isActive():
                 self._frame_timer.start()
             return
 
-        # Visível, habilitado e tocando: garante timer ativo e tenta captura por player.
-        if not self.is_capturing:
+        # Visível, habilitado e tocando: garante captura assíncrona sem bloquear a UI.
+        if self.is_capturing:
+            self._retry_timer.stop()
+            if not self._frame_timer.isActive():
+                self._frame_timer.start()
+            return
+
+        if not self._setup_in_progress:
             now = time.monotonic()
             if now - self._last_capture_attempt >= STREAM_RETRY_SEC:
                 self._start_capture_for_active_player()
-        if not self._frame_timer.isActive():
+            elif not self._retry_timer.isActive():
+                remaining_ms = max(
+                    50, int((STREAM_RETRY_SEC - (now - self._last_capture_attempt)) * 1000)
+                )
+                self._retry_timer.start(remaining_ms)
+
+        if any(v > 0.0 for v in self._levels) and not self._frame_timer.isActive():
             self._frame_timer.start()
 
     def _query_pipewire_streams(self) -> list[dict[str, Any]]:
@@ -366,11 +420,12 @@ class AudioVisualizer(QObject):
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             return []
 
-    def _resolve_mpris_pid(self) -> int | None:
-        pid_hint = extract_mpris_pid_hint(self._mpris_service)
+    def _resolve_mpris_pid(self, mpris_service: str | None = None) -> int | None:
+        service = self._mpris_service if mpris_service is None else mpris_service
+        pid_hint = extract_mpris_pid_hint(service)
         if pid_hint is not None:
             return pid_hint
-        if not self._mpris_service:
+        if not service:
             return None
         try:
             res = subprocess.run(
@@ -383,7 +438,7 @@ class AudioVisualizer(QObject):
                     "org.freedesktop.DBus",
                     "GetConnectionUnixProcessID",
                     "s",
-                    self._mpris_service,
+                    service,
                 ],
                 capture_output=True,
                 text=True,
@@ -400,16 +455,45 @@ class AudioVisualizer(QObject):
 
     def _start_capture_for_active_player(self) -> None:
         self._last_capture_attempt = time.monotonic()
+        self._retry_timer.stop()
+        service = self._mpris_service
+        player_name = self._mpris_player_name
+        with self._capture_lock:
+            self._capture_gen += 1
+            gen = self._capture_gen
+            if self._active_cancel_event is not None:
+                self._active_cancel_event.set()
+            cancel_event = threading.Event()
+            self._active_cancel_event = cancel_event
+            self._setup_in_progress = True
+            worker = threading.Thread(
+                target=self._capture_worker,
+                args=(gen, service, player_name, cancel_event),
+                daemon=True,
+                name="peek-vis-setup",
+            )
+            self._setup_thread = worker
+        worker.start()
+
+    def _capture_worker(
+        self,
+        gen: int,
+        service: str,
+        player_name: str,
+        cancel_event: threading.Event,
+    ) -> None:
+        if cancel_event.is_set():
+            return
         streams = self._query_pipewire_streams()
-        mpris_pid = self._resolve_mpris_pid()
-        matched = match_pipewire_stream(
-            self._mpris_service,
-            self._mpris_player_name,
-            mpris_pid,
-            streams,
-        )
+        if cancel_event.is_set():
+            return
+        mpris_pid = self._resolve_mpris_pid(service)
+        if cancel_event.is_set():
+            return
+        matched = match_pipewire_stream(service, player_name, mpris_pid, streams)
         if matched is None:
-            self._set_status("unavailable")
+            if not cancel_event.is_set():
+                self._capture_setup_finished.emit(gen, "unavailable")
             return
 
         out_ports = list(matched.get("output_ports") or [])
@@ -417,7 +501,11 @@ class AudioVisualizer(QObject):
         if not out_ports and node_name:
             out_ports = [f"{node_name}:output_FL", f"{node_name}:output_FR"]
         if not out_ports:
-            self._set_status("unavailable")
+            if not cancel_event.is_set():
+                self._capture_setup_finished.emit(gen, "unavailable")
+            return
+
+        if cancel_event.is_set():
             return
 
         props = (
@@ -445,37 +533,97 @@ class AudioVisualizer(QObject):
                 bufsize=0,
             )
         except (FileNotFoundError, OSError):
-            self._set_status("unavailable")
+            if not cancel_event.is_set():
+                self._capture_setup_finished.emit(gen, "unavailable")
             return
 
-        self._proc = proc
-        self._matched_node_id = matched.get("id")
-        self._stop_event.clear()
+        with self._capture_lock:
+            if cancel_event.is_set() or gen != self._capture_gen:
+                self._terminate_proc(proc)
+                return
+            self._proc = proc
+            self._matched_node_id = matched.get("id")
 
-        if not self._link_capture_ports(out_ports):
-            self._stop_capture()
-            self._set_status("unavailable")
+        if not self._link_capture_ports(out_ports, proc=proc, cancel_event=cancel_event) or cancel_event.is_set():
+            with self._capture_lock:
+                if self._proc is proc:
+                    self._proc = None
+                    self._matched_node_id = None
+            self._terminate_proc(proc)
+            if not cancel_event.is_set():
+                self._capture_setup_finished.emit(gen, "unavailable")
             return
 
-        with self._buf_lock:
-            self._has_fresh_audio = False
-            self._last_audio_mono = time.monotonic()
+        with self._capture_lock:
+            if cancel_event.is_set() or gen != self._capture_gen:
+                if self._proc is proc:
+                    self._proc = None
+                    self._matched_node_id = None
+                self._terminate_proc(proc)
+                return
+            with self._buf_lock:
+                self._has_fresh_audio = False
+                self._last_audio_mono = time.monotonic()
+            self._stop_event.clear()
+            reader = threading.Thread(
+                target=self._reader_loop,
+                args=(proc, cancel_event),
+                daemon=True,
+                name="peek-vis-reader",
+            )
+            self._reader_thread = reader
+        reader.start()
+        if not cancel_event.is_set():
+            self._capture_setup_finished.emit(gen, "active")
 
-        self._reader_thread = threading.Thread(
-            target=self._reader_loop,
-            args=(proc,),
-            daemon=True,
-            name="peek-vis-reader",
-        )
-        self._reader_thread.start()
-        self._set_status("active")
+    def _on_capture_setup_finished(self, gen: int, result_status: str) -> None:
+        with self._capture_lock:
+            if gen == self._capture_gen:
+                self._setup_in_progress = False
+        if (
+            gen != self._capture_gen
+            or not self._enabled
+            or not self._overlay_visible
+            or not self._is_playing
+        ):
+            if self.is_capturing:
+                self._stop_capture()
+            return
+        if result_status == "active" and self.is_capturing:
+            self._retry_timer.stop()
+            self._set_status("active")
+            if not self._frame_timer.isActive():
+                self._frame_timer.start()
+        else:
+            self._set_status("unavailable")
+            if all(v == 0.0 for v in self._levels):
+                self._frame_timer.stop()
+            self._retry_timer.start(int(STREAM_RETRY_SEC * 1000))
 
-    def _link_capture_ports(self, source_ports: list[str]) -> bool:
+    def _on_retry_tick(self) -> None:
+        if (
+            self._enabled
+            and self._overlay_visible
+            and self._is_playing
+            and not self.is_capturing
+            and not self._setup_in_progress
+        ):
+            self._start_capture_for_active_player()
+
+    def _link_capture_ports(
+        self,
+        source_ports: list[str],
+        proc: subprocess.Popen[bytes] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> bool:
         """Aguarda portas `peek-vis:input_*` e conecta explicitamente ao stream do player."""
+        target_proc = proc if proc is not None else self._proc
         in_ports: list[str] = []
         deadline = time.monotonic() + 0.6
         while time.monotonic() < deadline:
-            if self._proc is None or self._proc.poll() is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if target_proc is None or target_proc.poll() is not None:
                 return False
             try:
                 res = subprocess.run(
@@ -496,14 +644,20 @@ class AudioVisualizer(QObject):
                         break
             except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
                 return False
-            time.sleep(0.03)
+            if cancel_event is not None:
+                if cancel_event.wait(0.03):
+                    return False
+            else:
+                time.sleep(0.03)
 
-        if not in_ports:
+        if not in_ports or (cancel_event is not None and cancel_event.is_set()):
             return False
 
         linked = 0
         # Pareia por canal (FL->FL, FR->FR) ou fallback posicional para mono.
         for inp in in_ports:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
             suffix = inp.split(":", 1)[1].replace("input_", "")
             src = next(
                 (p for p in source_ports if p.endswith(f"_{suffix}")),
@@ -523,13 +677,17 @@ class AudioVisualizer(QObject):
                 continue
         return linked > 0
 
-    def _reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
+    def _reader_loop(
+        self,
+        proc: subprocess.Popen[bytes],
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         chunk_frames = 512
         chunk_bytes = chunk_frames * CHANNELS * 4
         stdout = proc.stdout
         if stdout is None:
             return
-        while not self._stop_event.is_set():
+        while not self._stop_event.is_set() and (cancel_event is None or not cancel_event.is_set()):
             data = stdout.read(chunk_bytes)
             if not data:
                 break
@@ -549,28 +707,20 @@ class AudioVisualizer(QObject):
                 self._last_audio_mono = time.monotonic()
 
     def _stop_capture(self) -> None:
-        self._stop_event.set()
-        proc = self._proc
-        self._proc = None
-        self._matched_node_id = None
-        if proc is not None:
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=0.4)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=0.3)
-            except OSError:
-                pass
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-        t = self._reader_thread
-        self._reader_thread = None
+        with self._capture_lock:
+            self._capture_gen += 1
+            self._setup_in_progress = False
+            if self._active_cancel_event is not None:
+                self._active_cancel_event.set()
+                self._active_cancel_event = None
+            self._stop_event.set()
+            proc = self._proc
+            self._proc = None
+            self._matched_node_id = None
+            t = self._reader_thread
+            self._reader_thread = None
+
+        self._terminate_proc(proc)
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=0.3)
         with self._buf_lock:
@@ -583,11 +733,6 @@ class AudioVisualizer(QObject):
         if not self._enabled or not self._overlay_visible:
             self._reconcile_state()
             return
-
-        if self._is_playing and not self.is_capturing:
-            now = time.monotonic()
-            if now - self._last_capture_attempt >= STREAM_RETRY_SEC:
-                self._start_capture_for_active_player()
 
         target = [0.0] * self._num_bands
         stale_capture = False
@@ -605,6 +750,8 @@ class AudioVisualizer(QObject):
 
         if stale_capture:
             self._stop_capture()
+            if self._enabled and self._overlay_visible and self._is_playing and not self._retry_timer.isActive():
+                self._retry_timer.start(int(STREAM_RETRY_SEC * 1000))
 
         next_levels = apply_envelope(self._levels, target)
         changed = any(abs(a - b) > 1e-4 for a, b in zip(next_levels, self._levels))
@@ -613,14 +760,18 @@ class AudioVisualizer(QObject):
             self.bands_updated.emit(list(self._levels))
 
         # Para o timer automaticamente quando pausado/indisponível e já assentado em zero.
-        if (not self._is_playing or not self.is_capturing) and all(v == 0.0 for v in self._levels):
-            if not self._is_playing:
-                self._frame_timer.stop()
+        if (
+            not self._is_playing
+            or self._status == "unavailable"
+            or (not self.is_capturing and not self._setup_in_progress)
+        ) and all(v == 0.0 for v in self._levels):
+            self._frame_timer.stop()
 
     def stop(self) -> None:
         """Encerramento limpo (chamado em aboutToQuit)."""
         self._enabled = False
         self._overlay_visible = False
         self._frame_timer.stop()
+        self._retry_timer.stop()
         self._stop_capture()
         self._set_status("inactive")
