@@ -33,6 +33,7 @@ DBUS_PROPERTIES_IFACE: str = "org.freedesktop.DBus.Properties"
 
 # Timer de fallback e varredura contínua
 REDISCOVER_INTERVAL_MS: int = 2_000
+VOLUME_DEBOUNCE_MS: int = 80
 
 
 class MprisClient(QObject):
@@ -84,6 +85,13 @@ class MprisClient(QObject):
         self._rediscover_timer.setInterval(REDISCOVER_INTERVAL_MS)
         self._rediscover_timer.timeout.connect(self._try_rediscover)
         self._rediscover_timer.start()
+
+        # Debounce para escrita de volume MPRIS durante arraste de slider
+        self._pending_volume: float | None = None
+        self._volume_timer = QTimer(self)
+        self._volume_timer.setSingleShot(True)
+        self._volume_timer.setInterval(VOLUME_DEBOUNCE_MS)
+        self._volume_timer.timeout.connect(self._flush_volume)
 
         # Procura um player logo na inicialização
         self._discover_player()
@@ -195,6 +203,8 @@ class MprisClient(QObject):
         """Conecta ao player MPRIS: cria interface + escuta PropertiesChanged."""
         # Desconecta signal anterior, se houver
         self._disconnect_properties_signal()
+        self._volume_timer.stop()
+        self._pending_volume = None
 
         self._player_service = service
         self._player_iface = QDBusInterface(
@@ -268,6 +278,8 @@ class MprisClient(QObject):
     def _clear_player(self) -> None:
         """Limpa referências ao player (desconectou ou não existe)."""
         self._disconnect_properties_signal()
+        self._volume_timer.stop()
+        self._pending_volume = None
 
         if self._player_service:
             print("[PEEK:MPRIS] Player desconectado.")
@@ -580,10 +592,17 @@ class MprisClient(QObject):
         self._player_iface.call(method)
 
     def set_volume(self, volume: float) -> None:
-        """Sincroniza o volume (0.0 a 1.0) forçando o MPRIS a igualar ao PulseAudio."""
+        """Agenda sincronização de volume (0.0 a 1.0) no MPRIS com debounce (~80ms)."""
         if not self._player_service:
             return
-            
+        self._pending_volume = max(0.0, min(1.0, float(volume)))
+        self._volume_timer.start()
+
+    def _flush_volume(self) -> None:
+        volume = self._pending_volume
+        self._pending_volume = None
+        if volume is None or not self._player_service:
+            return
         try:
             subprocess.run(
                 [

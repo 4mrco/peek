@@ -30,6 +30,7 @@ FFT_SIZE: int = 2048
 NUM_BANDS: int = 20
 FRAME_INTERVAL_MS: int = 33  # ~30 FPS
 STREAM_RETRY_SEC: float = 2.0
+AUDIO_STALE_TIMEOUT_SEC: float = 1.0
 SETTLE_EPS: float = 0.005
 NOISE_FLOOR_RMS: float = 1e-4
 
@@ -277,6 +278,7 @@ class AudioVisualizer(QObject):
         self._buf_lock = threading.Lock()
         self._ring = np.zeros(FFT_SIZE, dtype=np.float32)
         self._has_fresh_audio: bool = False
+        self._last_audio_mono: float = 0.0
         self._last_capture_attempt: float = 0.0
         self._matched_node_id: int | None = None
         self._agc_peak: float = 0.0
@@ -455,6 +457,10 @@ class AudioVisualizer(QObject):
             self._set_status("unavailable")
             return
 
+        with self._buf_lock:
+            self._has_fresh_audio = False
+            self._last_audio_mono = time.monotonic()
+
         self._reader_thread = threading.Thread(
             target=self._reader_loop,
             args=(proc,),
@@ -540,6 +546,7 @@ class AudioVisualizer(QObject):
                     self._ring[:-n] = self._ring[n:]
                     self._ring[-n:] = mono
                 self._has_fresh_audio = True
+                self._last_audio_mono = time.monotonic()
 
     def _stop_capture(self) -> None:
         self._stop_event.set()
@@ -569,6 +576,7 @@ class AudioVisualizer(QObject):
         with self._buf_lock:
             self._ring.fill(0.0)
             self._has_fresh_audio = False
+            self._last_audio_mono = 0.0
         self._agc_peak = 0.0
 
     def _on_frame_tick(self) -> None:
@@ -582,13 +590,21 @@ class AudioVisualizer(QObject):
                 self._start_capture_for_active_player()
 
         target = [0.0] * self._num_bands
+        stale_capture = False
         if self.is_capturing:
             with self._buf_lock:
                 samples = self._ring.copy()
                 fresh = self._has_fresh_audio
+                self._has_fresh_audio = False
+                last_audio = self._last_audio_mono
             if fresh:
                 raw = compute_raw_bands(samples, SAMPLE_RATE, self._num_bands)
                 target, self._agc_peak = normalize_bands_agc(raw, self._agc_peak)
+            elif last_audio > 0.0 and (time.monotonic() - last_audio) > AUDIO_STALE_TIMEOUT_SEC:
+                stale_capture = True
+
+        if stale_capture:
+            self._stop_capture()
 
         next_levels = apply_envelope(self._levels, target)
         changed = any(abs(a - b) > 1e-4 for a, b in zip(next_levels, self._levels))

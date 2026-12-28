@@ -109,20 +109,28 @@ class AnchoredHoverPopup(QWidget):
 
         if screen is not None:
             geo = screen.availableGeometry()
-            # No LayerShell Wayland, mapToGlobal pode retornar coords locais à superfície
-            parent_origin = parent.mapToGlobal(QPoint(0, 0)) if parent is not None else QPoint(0, 0)
-            using_screen_coords = not (
-                trigger_edge == "TopRight"
-                and parent is not None
-                and parent_origin == QPoint(0, 0)
-                and geo.width() > parent.width() + 50
+            # No LayerShell Wayland, coordenadas são relativas à superfície pai (independente de borda)
+            surface_relative = bool(
+                parent is not None and getattr(parent, "_use_layer_shell", False)
             )
-            if using_screen_coords:
-                x = max(geo.left() + 6, min(x, geo.right() - w - 6))
-                if y + h > geo.bottom() - 6 and anchor_rect.top() - h - 4 >= geo.top() + 6:
-                    y = anchor_rect.top() - h - 4 + self.HOVER_MARGIN_BOTTOM
-            elif parent is not None:
+            if surface_relative:
                 x = max(0, min(x, max(0, parent.width() - w)))
+                top_offset = int(getattr(parent, "TOP_OFFSET", 24))
+                max_bottom = geo.height() - top_offset
+                if y + h > max_bottom or anchor_rect.bottom() + h > max_bottom:
+                    flipped_y = anchor_rect.top() - h - 4 + self.HOVER_MARGIN_BOTTOM
+                    if flipped_y >= -top_offset:
+                        y = flipped_y
+                    else:
+                        y = max(-top_offset, max_bottom - h)
+            else:
+                x = max(geo.left() + 6, min(x, geo.right() - w - 6))
+                if y + h > geo.bottom() - 6:
+                    flipped_y = anchor_rect.top() - h - 4 + self.HOVER_MARGIN_BOTTOM
+                    if flipped_y >= geo.top() + 6:
+                        y = flipped_y
+                    else:
+                        y = max(geo.top() + 6, geo.bottom() - h - 6)
 
         self.move(x, y)
 

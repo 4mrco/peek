@@ -147,6 +147,8 @@ class PluginManager(QObject):
         icon = self._icons.get(pid)
         if icon is None:
             return QRect()
+        if getattr(self._sidebar, "_use_layer_shell", False):
+            return QRect(icon.mapTo(self._sidebar, QPoint(0, 0)), icon.size())
         return QRect(icon.mapToGlobal(QPoint(0, 0)), icon.size())
 
     def _on_icon_hover_enter(self, pid: str) -> None:

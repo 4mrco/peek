@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
 from PySide6.QtCore import QPoint, QRect
@@ -25,6 +25,9 @@ class PluginDescriptor:
     kind: Literal["builtin", "declarative"]
     capabilities: tuple[str, ...]
     entry_point: str
+    manifest: dict[str, Any] | None = field(
+        default=None, repr=False, compare=False, hash=False
+    )
 
 
 class PluginContext:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -203,6 +204,7 @@ def discover_declarative(
                 kind="declarative",
                 capabilities=tuple(caps),
                 entry_point=str(json_path),
+                manifest=copy.deepcopy(manifest),
             )
         )
 
