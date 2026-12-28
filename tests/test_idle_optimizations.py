@@ -196,6 +196,7 @@ class _FakePulse:
         "master_vol": 0.40,
         "master_mute": False,
         "mic_mute": False,
+        "mic_vol": 0.80,
         "default_sink": "sink_a",
         "default_source": "src_a",
         "apps": [{"index": 1, "name": "Brave", "vol": 0.50, "mute": False}],
@@ -227,6 +228,7 @@ class _FakePulse:
     def sink_list(self):
         return [
             SimpleNamespace(
+                index=0,
                 name="sink_a",
                 description="Speaker A",
                 mute=int(self.state["master_mute"]),
@@ -249,10 +251,12 @@ class _FakePulse:
     def source_list(self):
         return [
             SimpleNamespace(
+                index=0,
                 name="src_a",
                 description="Mic A",
                 mute=int(self.state["mic_mute"]),
                 monitor_of_sink_name=None,
+                volume=SimpleNamespace(values=[self.state["mic_vol"], self.state["mic_vol"]]),
             )
         ]
 
@@ -265,6 +269,7 @@ class TestTrackCAudioDemandDrivenSync(unittest.TestCase):
             "master_vol": 0.40,
             "master_mute": False,
             "mic_mute": False,
+            "mic_vol": 0.80,
             "apps": [{"index": 1, "name": "Brave", "vol": 0.50, "mute": False}],
             "fail_once": False,
         })
@@ -273,16 +278,19 @@ class TestTrackCAudioDemandDrivenSync(unittest.TestCase):
             client = AudioClient()
             vols: list[int] = []
             mutes: list[bool] = []
+            mic_vols: list[int] = []
             apps_seen: list[list] = []
             syncs: list[float] = []
             client.master_volume_changed.connect(vols.append)
             client.master_mute_changed.connect(mutes.append)
+            client.mic_volume_changed.connect(mic_vols.append)
             client.app_volumes_changed.connect(apps_seen.append)
             client.sync_completed.connect(lambda: syncs.append(time.monotonic()))
 
             # Wait for initial start() poll
             _wait_ms(120)
             self.assertEqual(vols[-1], 40)
+            self.assertEqual(mic_vols[-1], 80)
             self.assertTrue(client.is_polling_active())
 
             # Hide -> polling stops
@@ -294,10 +302,12 @@ class TestTrackCAudioDemandDrivenSync(unittest.TestCase):
             # Mutate external state while hidden -> should NOT poll while hidden
             _FakePulse.state["master_vol"] = 0.77
             _FakePulse.state["mic_mute"] = True
+            _FakePulse.state["mic_vol"] = 0.65
             _FakePulse.state["apps"].append({"index": 2, "name": "Spotify", "vol": 0.65, "mute": False})
             _wait_ms(600)
             self.assertEqual(len(syncs), sync_count_hidden)
             self.assertEqual(vols[-1], 40)
+            self.assertEqual(mic_vols[-1], 80)
 
             # Reopen -> immediate async refresh (< 120ms, far below 500ms)
             t0 = time.monotonic()
@@ -306,6 +316,7 @@ class TestTrackCAudioDemandDrivenSync(unittest.TestCase):
             self.assertGreater(len(syncs), sync_count_hidden)
             self.assertLess(syncs[-1] - t0, 0.25)
             self.assertEqual(vols[-1], 77)
+            self.assertEqual(mic_vols[-1], 65)
             self.assertTrue(client.is_mic_muted())
             self.assertEqual(len(apps_seen[-1]), 2)
 

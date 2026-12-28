@@ -11,6 +11,7 @@ from typing import Any
 
 from PySide6.QtCore import QRect, QTimer, Qt
 from PySide6.QtWidgets import QGridLayout, QLabel, QVBoxLayout, QWidget, QWidgetAction
+from shiboken6 import isValid
 
 from core.plugins.base import BasePlugin, PluginContext, PluginDescriptor
 from ui.components.clickable_icon import PluginIcon
@@ -401,13 +402,13 @@ class SystemMonitorPlugin(BasePlugin):
         self._telemetry = SystemTelemetry()
 
         self._hover_label: QLabel | None = None
-        self._hover_timer = QTimer()
+        self._hover_timer = QTimer(ctx.qt_parent)
         self._hover_timer.setInterval(1000)
         self._hover_timer.timeout.connect(self._refresh_hover)
 
         self._panel_label: QLabel | None = None
         self._proc_rows: list[tuple[QLabel, QLabel, QLabel]] = []
-        self._panel_timer = QTimer()
+        self._panel_timer = QTimer(ctx.qt_parent)
         self._panel_timer.setInterval(1000)
         self._panel_timer.timeout.connect(self._refresh_panel)
 
@@ -535,12 +536,17 @@ class SystemMonitorPlugin(BasePlugin):
                 c_ram.setText("—")
 
     def on_overlay_hidden(self) -> None:
-        self._hover_timer.stop()
-        self._panel_timer.stop()
+        if isValid(self._hover_timer):
+            self._hover_timer.stop()
+        if isValid(self._panel_timer):
+            self._panel_timer.stop()
         self._hover_label = None
         self._panel_label = None
         self._proc_rows = []
 
     def teardown(self) -> None:
         self.on_overlay_hidden()
+        for timer in (self._hover_timer, self._panel_timer):
+            if isValid(timer):
+                timer.deleteLater()
         self._icon = None

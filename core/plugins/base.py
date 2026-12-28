@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
-from PySide6.QtCore import QPoint, QRect
+from PySide6.QtCore import QObject, QPoint, QRect
 from PySide6.QtWidgets import QMenu, QWidget
 
 if TYPE_CHECKING:
@@ -48,6 +48,10 @@ class PluginContext:
     @property
     def plugin_id(self) -> str:
         return self._plugin_id
+
+    @property
+    def qt_parent(self) -> QObject | None:
+        return self._sidebar if isinstance(self._sidebar, QObject) else None
 
     @property
     def accent_color(self) -> str:

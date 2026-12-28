@@ -564,6 +564,8 @@ class SidebarWindow(QWidget):
             self._layer_shell = LayerShellSurface(handle)
             self._layer_window_ptr = handle_id
         self._layer_shell.configure_overlay(self._trigger_edge, self.TOP_OFFSET)
+        if self.width() > 0 and self.height() > 0:
+            self._layer_shell.set_desired_size(self.width(), self.height())
 
     def _setup_ui(self) -> None:
         """Layout principal da sidebar com widgets de funcionalidade."""
@@ -735,13 +737,12 @@ class SidebarWindow(QWidget):
 
 
     def _screen_geometry(self) -> QRect:
-        """Retorna a geometria disponível do monitor principal.
+        """Retorna a geometria disponível do monitor onde a janela está (ou primário).
 
-        Usa QGuiApplication.primaryScreen() para leitura direta do hardware,
-        ignorando qualquer contexto de janela Qt ativa. availableGeometry()
-        exclui painéis/taskbar do KDE, garantindo posicionamento correto.
+        Prefere self.screen() para respeitar multi-monitor quando
+        wantsToBeOnActiveScreen=True no LayerShellQt; fallback para primaryScreen().
         """
-        screen = QGuiApplication.primaryScreen()
+        screen = self.screen() or QGuiApplication.primaryScreen()
         assert screen is not None, "Nenhum monitor detectado"
         return screen.availableGeometry()
 
@@ -862,6 +863,8 @@ class SidebarWindow(QWidget):
             win_h = card_sz.height()
             self.main_card.resize(card_sz)
             self.setFixedSize(win_w, win_h)
+            if self._layer_shell is not None:
+                self._layer_shell.set_desired_size(win_w, win_h)
             if not hasattr(self, "_animation") or self._animation.state() != self._animation.State.Running:
                 pos = (
                     self._card_onscreen_pos()

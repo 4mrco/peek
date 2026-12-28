@@ -133,12 +133,14 @@ class _ThreadRecordingPulse:
     def sink_list(self):
         return [
             SimpleNamespace(
+                index=0,
                 name="sink_a",
                 description="Speaker A",
                 mute=0,
                 volume=SimpleNamespace(values=[0.5, 0.5]),
             ),
             SimpleNamespace(
+                index=1,
                 name="sink_b",
                 description="Speaker B",
                 mute=0,
@@ -160,6 +162,7 @@ class _ThreadRecordingPulse:
     def source_list(self):
         return [
             SimpleNamespace(
+                index=0,
                 name="src_a",
                 description="Mic A",
                 mute=0,

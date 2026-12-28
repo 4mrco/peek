@@ -11,6 +11,7 @@ from PySide6.QtDBus import QDBusConnection, QDBusInterface
 from PySide6.QtWidgets import QLabel, QWidget
 
 from core.plugins.base import BasePlugin, PluginContext, PluginDescriptor
+from shiboken6 import isValid
 from ui.components.clickable_icon import PluginIcon
 
 _INHIBIT_SERVICE = "org.freedesktop.PowerManagement.Inhibit"
@@ -45,7 +46,7 @@ class SleepInhibitorPlugin(BasePlugin):
         self._cookie: int | None = None
         self._expires_at: float | None = None
 
-        self._timer = QTimer()
+        self._timer = QTimer(ctx.qt_parent)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._uninhibit)
 
@@ -82,7 +83,8 @@ class SleepInhibitorPlugin(BasePlugin):
         self._update_icon_state()
 
     def _uninhibit(self) -> None:
-        self._timer.stop()
+        if isValid(self._timer):
+            self._timer.stop()
         self._expires_at = None
         if self._cookie is not None:
             iface = self._iface()
@@ -177,4 +179,6 @@ class SleepInhibitorPlugin(BasePlugin):
 
     def teardown(self) -> None:
         self._uninhibit()
+        if isValid(self._timer):
+            self._timer.deleteLater()
         self._icon = None

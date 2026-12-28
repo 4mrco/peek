@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from ui.components.clickable_icon import ClickableLabel, is_safe_regular_file
@@ -313,10 +314,12 @@ class SlideSwitch(QWidget):
 class ControlCenter(QWidget):
     """Janela de configurações e diagnóstico do PEEK."""
 
+    _PREVIEW_SLIDE_COOLDOWN_SEC: float = 2.0
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(None)
-        self._centered: bool = False  
+        self._centered: bool = False
+        self._last_preview_slide_mono: float = 0.0
 
         self._config = load_config()
         self._current_primary: str = self._config["primary_color"]
@@ -340,7 +343,7 @@ class ControlCenter(QWidget):
 
         self._auto_refresh_timer = QTimer(self)
         self._auto_refresh_timer.setInterval(5000)
-        self._auto_refresh_timer.timeout.connect(self._load_logs)
+        self._auto_refresh_timer.timeout.connect(self._on_auto_refresh_logs)
 
         self._setup_ui()
 
@@ -367,7 +370,8 @@ class ControlCenter(QWidget):
         a qualquer outra (ex: a sidebar) no protocolo Wayland.
         """
         super().showEvent(event)
-        self._auto_refresh_timer.start()
+        if self._log_view.isVisible():
+            self._auto_refresh_timer.start()
 
         # ── Corte do parentesco transiente nativo ───────────────────────
         handle = self.windowHandle()
@@ -1009,12 +1013,16 @@ class ControlCenter(QWidget):
             btn = self._btn_edit_bg
             
         dialog = ColorPickerDialog(current_color, self)
+        self._last_preview_slide_mono = 0.0
         
         from PySide6.QtWidgets import QApplication
         original_css = QApplication.instance().styleSheet() or self.styleSheet()
         if not original_css:
             original_css = self._global_stylesheet(self._current_primary, self._current_bg)
             
+        dialog.live_preview_cb.toggled.connect(
+            lambda checked: setattr(self, "_last_preview_slide_mono", 0.0) if not checked else None
+        )
         dialog.color_previewed.connect(lambda hex_code: self._preview_theme(color_type, hex_code, dialog))
         dialog.preview_canceled.connect(lambda: self._cancel_theme_preview(original_css))
         dialog.color_applied.connect(lambda hex_code: self._apply_theme(color_type, hex_code, btn))
@@ -1038,7 +1046,10 @@ class ControlCenter(QWidget):
         self._call_daemon("PreviewAppearance", background, primary, self._current_opacity)
         
         if dialog.live_preview_cb.isChecked():
-            self._call_daemon("SlideIn")
+            now = time.monotonic()
+            if (now - self._last_preview_slide_mono) >= self._PREVIEW_SLIDE_COOLDOWN_SEC:
+                self._last_preview_slide_mono = now
+                self._call_daemon("SlideIn")
 
     def _apply_theme(self, color_type: str, hex_code: str, btn: QPushButton) -> None:
         if color_type == "primary":
@@ -1266,6 +1277,28 @@ class ControlCenter(QWidget):
         card.setFrameShape(QFrame.Shape.NoFrame)
         return card
 
+    @staticmethod
+    def _read_log_tail(path: Path, max_bytes: int = 16384, max_lines: int = 50) -> list[str]:
+        """Lê apenas os últimos bytes do arquivo de log para evitar reler arquivos grandes."""
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            chunk = fh.read().decode("utf-8", errors="replace")
+        lines = chunk.splitlines()
+        if start > 0 and len(lines) > 1:
+            lines = lines[1:]
+        return lines[-max_lines:]
+
+    @Slot()
+    def _on_auto_refresh_logs(self) -> None:
+        """Só relê peek.log periodicamente enquanto o painel de log estiver aberto."""
+        if not self._log_view.isVisible():
+            self._auto_refresh_timer.stop()
+            return
+        self._load_logs()
+
     @Slot()
     def _load_logs(self) -> None:
         """Lê as últimas 50 linhas do peek.log, exibe no log_view e atualiza o LED."""
@@ -1279,8 +1312,8 @@ class ControlCenter(QWidget):
             return
 
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-            last_50 = "\n".join(lines[-50:]) if len(lines) > 50 else "\n".join(lines)
+            last_lines = self._read_log_tail(path)
+            last_50 = "\n".join(last_lines)
             self._log_view.setPlainText(last_50)
             # Rola para o final
             self._log_view.verticalScrollBar().setValue(
@@ -1307,10 +1340,16 @@ class ControlCenter(QWidget):
 
     @Slot()
     def _toggle_log_view(self) -> None:
-        """Expande/recolhe o painel de log e ajusta o tamanho da janela."""
-        visible = self._log_view.isVisible()
-        self._log_view.setVisible(not visible)
-        self._toggle_log_btn.setText("Ocultar Log" if not visible else "Mostrar Log")
+        """Expande/recolhe o painel de log e ajusta o polling conforme visibilidade."""
+        show = not self._log_view.isVisible()
+        self._log_view.setVisible(show)
+        self._toggle_log_btn.setText("Ocultar Log" if show else "Mostrar Log")
+        if show:
+            self._load_logs()
+            if self.isVisible():
+                self._auto_refresh_timer.start()
+        else:
+            self._auto_refresh_timer.stop()
         # SetFixedSize no layout garante que a janela encolhe/expande automaticamente.
 
     @Slot(bool)
@@ -1327,11 +1366,15 @@ class ControlCenter(QWidget):
         
         # Envia ordem ao processo Daemon isolado (que roda o Controller)
         val = "true" if active else "false"
-        subprocess.run(
-            ["qdbus", "org.peek.App", "/App", "org.peek.App.SetServiceActive", val],
-            capture_output=True,
-            check=False
-        )
+        try:
+            subprocess.run(
+                ["qdbus", "org.peek.App", "/App", "org.peek.App.SetServiceActive", val],
+                capture_output=True,
+                check=False,
+                timeout=2,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
 
     # ── Stylesheet ────────────────────────────────────────────────────────
 

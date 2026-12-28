@@ -22,6 +22,7 @@ Slots para a UI:
 
 from __future__ import annotations
 
+import re
 import subprocess
 import threading
 import time
@@ -30,7 +31,7 @@ from typing import Any
 
 import pulsectl
 
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QMetaObject, QObject, QThread, QTimer, Qt, Signal, Slot
 
 
 # Intervalo de polling (ms) — pulsectl event_callback é bloqueante,
@@ -111,6 +112,7 @@ class _AudioWorker(QObject):
         self._last_balance:     float                = 0.0
         self._is_mono:          bool                 = False
         self._mono_base_sink:   str                  = ""
+        self._ever_connected:   bool                 = False
 
     def mark_user_write(self) -> None:
         """Registra escrita do usuário para impedir que um poll em voo sobrescreva o estado."""
@@ -121,16 +123,27 @@ class _AudioWorker(QObject):
         with self._write_lock:
             return self._write_seq
 
+    def _close_pulse(self) -> None:
+        """Fecha e limpa a conexão persistente de leitura com o PulseAudio."""
+        if self._pulse is not None:
+            try:
+                self._pulse.close()
+            except Exception:
+                pass
+            self._pulse = None
+
     def _ensure_connected(self) -> bool:
         if self._pulse is not None:
             return True
         try:
             self._pulse = pulsectl.Pulse("peek-volume")
-            print("[PEEK:Audio] Conectado ao PulseAudio.")
+            if not self._ever_connected:
+                self._ever_connected = True
+                print("[PEEK:Audio] Conectado ao PulseAudio.")
             return True
         except Exception as e:
             print(f"[PEEK:Audio] Falha ao conectar ao PulseAudio: {e}")
-            self._pulse = None
+            self._close_pulse()
             return False
 
     @Slot()
@@ -164,20 +177,19 @@ class _AudioWorker(QObject):
         else:
             if self._timer is not None and self._timer.isActive():
                 self._timer.stop()
+            self._close_pulse()
 
     @Slot()
     def stop(self) -> None:
-        """Para o timer e fecha a conexão."""
+        """Para o timer, fecha a conexão e limpa peek_mono_sink se ativo."""
         with self._state_lock:
             self._polling_active = False
+            was_mono = self._is_mono
         if self._timer:
             self._timer.stop()
-        if self._pulse:
-            try:
-                self._pulse.close()
-            except Exception:
-                pass
-            self._pulse = None
+        self._close_pulse()
+        if was_mono:
+            self.set_mono_mode(False)
 
     def _poll(self) -> None:
         """Lê o estado atual do PulseAudio e emite sinais se mudou."""
@@ -192,12 +204,7 @@ class _AudioWorker(QObject):
             self.sync_completed.emit()
         except (pulsectl.PulseError, OSError) as e:
             print(f"[PEEK:Audio] Conexão PulseAudio perdida ({e}); reconectará sob demanda.")
-            try:
-                if self._pulse is not None:
-                    self._pulse.close()
-            except Exception:
-                pass
-            self._pulse = None
+            self._close_pulse()
         except Exception:
             print("[PEEK:Audio] Erro no polling:")
             traceback.print_exc()
@@ -212,10 +219,19 @@ class _AudioWorker(QObject):
         if seq_before is not None and self._get_write_seq() != seq_before:
             return
 
+        recovered_base = ""
+        if default_name == MONO_SINK_NAME:
+            with self._state_lock:
+                has_base = bool(self._mono_base_sink)
+            if not has_base:
+                recovered_base = self._extract_mono_master_from_modules(self._pulse)
+
         with self._state_lock:
             self._is_mono = (default_name == MONO_SINK_NAME)
             if default_name and default_name != MONO_SINK_NAME:
                 self._mono_base_sink = default_name
+            elif recovered_base:
+                self._mono_base_sink = recovered_base
             active_hw_name = self._mono_base_sink if self._is_mono else default_name
             self._sinks_cache = [
                 {
@@ -303,52 +319,50 @@ class _AudioWorker(QObject):
     def _poll_mic(self, seq_before: int | None = None) -> None:
         """Lê o estado de mute da source padrão (microfone)."""
         assert self._pulse is not None
-        try:
-            server_info = self._pulse.server_info()
-            default_src = server_info.default_source_name
-            sources = self._pulse.source_list()
-            if seq_before is not None and self._get_write_seq() != seq_before:
-                return
+        server_info = self._pulse.server_info()
+        default_src = getattr(server_info, "default_source_name", "") or ""
+        sources = self._pulse.source_list()
+        if seq_before is not None and self._get_write_seq() != seq_before:
+            return
 
-            sources_cache = [
-                {
-                    "name": src.name,
-                    "description": src.description or src.name,
-                    "is_default": src.name == default_src,
-                }
-                for src in sources
-                if getattr(src, "monitor_of_sink_name", None) is None
-                and not src.name.endswith(".monitor")
-            ]
-            with self._state_lock:
-                self._sources_cache = sources_cache
+        sources_cache = [
+            {
+                "name": src.name,
+                "description": src.description or src.name,
+                "is_default": src.name == default_src,
+            }
+            for src in sources
+            if getattr(src, "monitor_of_sink_name", None) is None
+            and not src.name.endswith(".monitor")
+        ]
+        with self._state_lock:
+            self._sources_cache = sources_cache
 
-            for src in sources:
-                if src.name == default_src:
-                    muted = bool(src.mute)
-                    vol_obj = getattr(src, "volume", None)
-                    ch_vals = list(vol_obj.values) if vol_obj is not None else []
-                    vol_pct: int | None = None
-                    if ch_vals:
-                        vol_pct = max(0, min(150, round((sum(ch_vals) / len(ch_vals)) * 100)))
-                    emit_mic_mute: bool | None = None
-                    emit_mic_vol: int | None = None
-                    with self._state_lock:
-                        if muted != self._last_mic_mute:
-                            self._last_mic_mute = muted
-                            emit_mic_mute = muted
-                        if vol_pct is not None and vol_pct != self._last_mic_vol:
-                            self._last_mic_vol = vol_pct
-                            emit_mic_vol = vol_pct
-                    if emit_mic_mute is not None:
-                        self.mic_mute_changed.emit(emit_mic_mute)
-                    if emit_mic_vol is not None:
-                        self.mic_volume_changed.emit(emit_mic_vol)
-                    break
-        except (pulsectl.PulseError, OSError):
-            raise
-        except Exception:
-            pass  # source pode não estar disponível em todos os sistemas
+        if not default_src:
+            return
+
+        for src in sources:
+            if src.name == default_src:
+                muted = bool(src.mute)
+                vol_obj = getattr(src, "volume", None)
+                ch_vals = list(vol_obj.values) if vol_obj is not None else []
+                vol_pct: int | None = None
+                if ch_vals:
+                    vol_pct = max(0, min(150, round((sum(ch_vals) / len(ch_vals)) * 100)))
+                emit_mic_mute: bool | None = None
+                emit_mic_vol: int | None = None
+                with self._state_lock:
+                    if muted != self._last_mic_mute:
+                        self._last_mic_mute = muted
+                        emit_mic_mute = muted
+                    if vol_pct is not None and vol_pct != self._last_mic_vol:
+                        self._last_mic_vol = vol_pct
+                        emit_mic_vol = vol_pct
+                if emit_mic_mute is not None:
+                    self.mic_mute_changed.emit(emit_mic_mute)
+                if emit_mic_vol is not None:
+                    self.mic_volume_changed.emit(emit_mic_vol)
+                break
 
     # ── Métodos chamados da thread principal (via slots) ─────────────
 
@@ -619,11 +633,32 @@ class _AudioWorker(QObject):
             print(f"[PEEK:Audio] Erro ao definir balanço master: {e}")
 
     def _find_mono_module_index(self, p: pulsectl.Pulse) -> int | None:
-        for mod in p.module_list():
+        try:
+            modules = p.module_list()
+        except (AttributeError, pulsectl.PulseError, OSError):
+            return None
+        for mod in modules:
             arg = getattr(mod, "argument", "") or ""
             if MONO_SINK_NAME in arg:
                 return mod.index
         return None
+
+    def _extract_mono_master_from_modules(self, p: pulsectl.Pulse) -> str:
+        """Recupera master=<sink> dos argumentos de module-remap-sink (sobrevive a restart)."""
+        try:
+            modules = p.module_list()
+        except (AttributeError, pulsectl.PulseError, OSError):
+            return ""
+        for mod in modules:
+            arg = getattr(mod, "argument", "") or ""
+            if MONO_SINK_NAME not in arg:
+                continue
+            match = re.search(r'(?:^|\s)master=("[^"]+"|\'[^\']+\'|\S+)', arg)
+            if match:
+                master = match.group(1).strip("\"'")
+                if master and master != MONO_SINK_NAME:
+                    return master
+        return ""
 
     @Slot(bool)
     def set_mono_mode(self, enabled: bool) -> None:
@@ -661,6 +696,7 @@ class _AudioWorker(QObject):
                                 ["pactl", "load-module", "module-remap-sink", *args.split()],
                                 capture_output=True,
                                 check=False,
+                                timeout=2,
                             )
                         for _ in range(10):
                             time.sleep(0.03)
@@ -688,6 +724,8 @@ class _AudioWorker(QObject):
                 else:
                     with self._state_lock:
                         target_name = self._mono_base_sink
+                    if not target_name:
+                        target_name = self._extract_mono_master_from_modules(p)
                     target_sink = next((s for s in sinks if s.name == target_name and s.name != MONO_SINK_NAME), None)
                     if target_sink is None:
                         target_sink = next((s for s in sinks if s.name != MONO_SINK_NAME), None)
@@ -791,6 +829,7 @@ class AudioClient(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
 
+        self._stopped: bool = False
         self._thread = QThread(self)
         self._thread.setObjectName("AudioThread")
 
@@ -851,7 +890,6 @@ class AudioClient(QObject):
 
         # Thread lifecycle
         self._thread.started.connect(self._worker.start)
-        self._thread.finished.connect(self._worker.stop)
         self._thread.finished.connect(self._worker.deleteLater)
 
         # Inicia a thread
@@ -969,9 +1007,21 @@ class AudioClient(QObject):
         self._req_set_mono_mode.emit(enabled)
 
     def stop(self) -> None:
-        """Para a thread de áudio graciosamente."""
-        self._thread.quit()
-        self._thread.wait(2000)
+        """Para a thread de áudio graciosamente e limpa recursos/peek_mono_sink."""
+        if self._stopped:
+            return
+        self._stopped = True
+        if self._thread.isRunning():
+            if QThread.currentThread() is not self._thread:
+                QMetaObject.invokeMethod(
+                    self._worker,
+                    "stop",
+                    Qt.ConnectionType.BlockingQueuedConnection,
+                )
+            else:
+                self._worker.stop()
+            self._thread.quit()
+            self._thread.wait(2000)
 
     def get_stream_name(self, index: int) -> str | None:
         """Expõe a busca do nome do stream a partir do worker."""

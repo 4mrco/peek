@@ -343,6 +343,9 @@ class Controller(QObject):
 
     def _open_overlay(self) -> None:
         """Fluxo unificado de abertura (usado por Toggle e SlideIn)."""
+        if self._initialized and self._sidebar is not None and self._sidebar.is_visible:
+            self._hide_timer.stop()
+            return
         was_initialized = self._initialized
         self._ensure_initialized()
         assert self._sidebar is not None

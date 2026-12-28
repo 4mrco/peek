@@ -66,6 +66,7 @@ class MprisClient(QObject):
         self._player_service: str = ""
         self._player_iface: QDBusInterface | None = None
         self._signal_connected: bool = False
+        self._seeked_connected: bool = False
         self._overlay_visible: bool = True
         self._dirty_while_hidden: bool = False
 
@@ -92,9 +93,6 @@ class MprisClient(QObject):
         self._volume_timer.setSingleShot(True)
         self._volume_timer.setInterval(VOLUME_DEBOUNCE_MS)
         self._volume_timer.timeout.connect(self._flush_volume)
-
-        # Procura um player logo na inicialização
-        self._discover_player()
 
     # ── Descoberta de player ─────────────────────────────────────────
 
@@ -220,23 +218,27 @@ class MprisClient(QObject):
         # O payload (interface, changed_props, invalidated) é IGNORADO
         # porque PySide6 não desempacota a{sv}. Usamos o signal apenas
         # como trigger para re-ler via property() e busctl.
-        self._signal_connected = self._bus.connect(
-            service,
-            MPRIS_PATH,
-            DBUS_PROPERTIES_IFACE,
-            "PropertiesChanged",
-            self,
-            SLOT("_on_properties_changed()"),
+        self._signal_connected = bool(
+            self._bus.connect(
+                service,
+                MPRIS_PATH,
+                DBUS_PROPERTIES_IFACE,
+                "PropertiesChanged",
+                self,
+                SLOT("_on_properties_changed()"),
+            )
         )
 
         # Conecta ao signal Seeked nativo do player MPRIS
-        self._bus.connect(
-            service,
-            MPRIS_PATH,
-            MPRIS_PLAYER_IFACE,
-            "Seeked",
-            self,
-            SLOT("_on_seeked(qlonglong)"),
+        self._seeked_connected = bool(
+            self._bus.connect(
+                service,
+                MPRIS_PATH,
+                MPRIS_PLAYER_IFACE,
+                "Seeked",
+                self,
+                SLOT("_on_seeked(qlonglong)"),
+            )
         )
 
         signal_status = "signal OK" if self._signal_connected else "sem signal"
@@ -244,14 +246,19 @@ class MprisClient(QObject):
 
     def force_sync_ui(self) -> None:
         """Força a emissão do estado atual do player, usado logo após a UI conectar os slots."""
+        if not self._player_service:
+            self._discover_player()
+            return
         self._refresh_state(force_emit=True)
 
-        # Leitura inicial do estado
-        self._refresh_state()
-
     def _disconnect_properties_signal(self) -> None:
-        """Desconecta o signal PropertiesChanged do player anterior."""
-        if self._signal_connected and self._player_service:
+        """Desconecta os signals PropertiesChanged e Seeked do player anterior."""
+        if not self._player_service:
+            self._signal_connected = False
+            self._seeked_connected = False
+            return
+
+        if self._signal_connected:
             try:
                 self._bus.disconnect(
                     self._player_service,
@@ -261,6 +268,14 @@ class MprisClient(QObject):
                     self,
                     SLOT("_on_properties_changed()"),
                 )
+            except Exception as e:
+                import logging
+                logging.warning(f"[PEEK:MPRIS] Falha silenciosa ao desconectar PropertiesChanged antigo: {e}")
+            finally:
+                self._signal_connected = False
+
+        if self._seeked_connected:
+            try:
                 self._bus.disconnect(
                     self._player_service,
                     MPRIS_PATH,
@@ -271,9 +286,9 @@ class MprisClient(QObject):
                 )
             except Exception as e:
                 import logging
-                logging.warning(f"[PEEK:MPRIS] Falha silenciosa ao desconectar signal do player antigo: {e}")
+                logging.warning(f"[PEEK:MPRIS] Falha silenciosa ao desconectar Seeked antigo: {e}")
             finally:
-                self._signal_connected = False
+                self._seeked_connected = False
 
     def _clear_player(self) -> None:
         """Limpa referências ao player (desconectou ou não existe)."""

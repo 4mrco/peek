@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QProcess, QRect, QTimer
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget, QWidgetAction
+from shiboken6 import isValid
 
 from core.plugins.base import BasePlugin, PluginContext, PluginDescriptor
 from ui.components.clickable_icon import PluginIcon
@@ -79,12 +80,12 @@ class NetworkVpnPlugin(BasePlugin):
         self._prev_net: tuple[int, int, float] | None = None
 
         self._hover_lbl: QLabel | None = None
-        self._hover_timer = QTimer()
+        self._hover_timer = QTimer(ctx.qt_parent)
         self._hover_timer.setInterval(1000)
         self._hover_timer.timeout.connect(self._refresh_hover)
 
         self._panel_lbl: QLabel | None = None
-        self._panel_timer = QTimer()
+        self._panel_timer = QTimer(ctx.qt_parent)
         self._panel_timer.setInterval(1000)
         self._panel_timer.timeout.connect(self._refresh_panel)
 
@@ -325,11 +326,16 @@ class NetworkVpnPlugin(BasePlugin):
         self._panel_lbl.setText(self._format_live_text(self._panel_summary))
 
     def on_overlay_hidden(self) -> None:
-        self._hover_timer.stop()
-        self._panel_timer.stop()
+        if isValid(self._hover_timer):
+            self._hover_timer.stop()
+        if isValid(self._panel_timer):
+            self._panel_timer.stop()
         self._hover_lbl = None
         self._panel_lbl = None
 
     def teardown(self) -> None:
         self.on_overlay_hidden()
+        for timer in (self._hover_timer, self._panel_timer):
+            if isValid(timer):
+                timer.deleteLater()
         self._icon = None

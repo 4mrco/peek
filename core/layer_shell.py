@@ -11,7 +11,7 @@ from __future__ import annotations
 import ctypes
 from typing import Any
 
-from PySide6.QtCore import QMargins
+from PySide6.QtCore import QMargins, QSize
 from PySide6.QtGui import QGuiApplication, QWindow
 
 # Enumerações verificadas em /usr/lib64/libLayerShellQtInterface.so.6
@@ -40,6 +40,7 @@ _SYM_SET_KB = "_ZN12LayerShellQt6Window24setKeyboardInteractivityENS0_21Keyboard
 _SYM_SET_ACTIVATE = "_ZN12LayerShellQt6Window17setActivateOnShowEb"
 _SYM_SET_MARGINS = "_ZN12LayerShellQt6Window10setMarginsERK8QMargins"
 _SYM_SET_ACTIVE_SCREEN = "_ZN12LayerShellQt6Window26setWantsToBeOnActiveScreenEb"
+_SYM_SET_DESIRED_SIZE = "_ZN12LayerShellQt6Window14setDesiredSizeERK5QSize"
 
 _LIB_CACHE: ctypes.CDLL | None = None
 _LIB_CHECKED: bool = False
@@ -86,6 +87,11 @@ def _load_library() -> ctypes.CDLL | None:
         fn_active_screen = getattr(lib, _SYM_SET_ACTIVE_SCREEN)
         fn_active_screen.argtypes = [ctypes.c_void_p, ctypes.c_bool]
         fn_active_screen.restype = None
+
+        fn_desired_size = getattr(lib, _SYM_SET_DESIRED_SIZE, None)
+        if fn_desired_size is not None:
+            fn_desired_size.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            fn_desired_size.restype = None
 
         _LIB_CACHE = lib
     except (OSError, AttributeError):
@@ -150,3 +156,12 @@ class LayerShellSurface:
         margins = QMargins(int(left), int(top), int(right), int(bottom))
         m_ptr = self._shiboken.getCppPointer(margins)[0]
         getattr(self._lib, _SYM_SET_MARGINS)(self._ls_ptr, m_ptr)
+
+    def set_desired_size(self, width: int, height: int) -> None:
+        """Atualiza LayerShellQt::Window::setDesiredSize mantendo QSize vivo na chamada C++."""
+        fn = getattr(self._lib, _SYM_SET_DESIRED_SIZE, None)
+        if fn is None:
+            return
+        size = QSize(max(0, int(width)), max(0, int(height)))
+        s_ptr = self._shiboken.getCppPointer(size)[0]
+        fn(self._ls_ptr, s_ptr)

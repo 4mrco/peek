@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.plugins.base import BasePlugin, PluginContext, PluginDescriptor
+from shiboken6 import isValid
 from ui.components.clickable_icon import PluginIcon
 
 
@@ -29,7 +30,7 @@ class PowerMenuPlugin(BasePlugin):
         self._scheduled_action: str | None = None
         self._scheduled_at: float | None = None
 
-        self._sched_timer = QTimer()
+        self._sched_timer = QTimer(ctx.qt_parent)
         self._sched_timer.setSingleShot(True)
         self._sched_timer.timeout.connect(self._execute_scheduled)
 
@@ -75,7 +76,8 @@ class PowerMenuPlugin(BasePlugin):
             self._icon.set_active_state(True, self.ctx.accent_color)
 
     def _cancel_schedule(self) -> None:
-        self._sched_timer.stop()
+        if isValid(self._sched_timer):
+            self._sched_timer.stop()
         self._scheduled_action = None
         self._scheduled_at = None
         if self._icon is not None:
@@ -222,4 +224,6 @@ class PowerMenuPlugin(BasePlugin):
 
     def teardown(self) -> None:
         self._cancel_schedule()
+        if isValid(self._sched_timer):
+            self._sched_timer.deleteLater()
         self._icon = None
